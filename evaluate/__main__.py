@@ -35,7 +35,7 @@ def get_evaluator(threshold: float = 0.9) -> Evaluator:
     """
     evaluator = Evaluator()
     groups = get_evaluation_groups()
-    # evaluator.add_evaluation("distance", PairDistanceAllEvaluation(groups=groups))
+    evaluator.add_evaluation("distance", PairDistanceAllEvaluation(groups=groups))
     evaluator.add_evaluation("counterpart", CounterpartDistanceAllEvaluation())
     return evaluator
 
