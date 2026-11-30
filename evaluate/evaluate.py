@@ -456,12 +456,21 @@ class PairMeanCounterpartDistanceEvaluation(Evaluation):
             annotation = pred_annotations[best_gt_index]
             if not annotation.counterpart.visible and not annotation.fastened:
                 counterpart_distances.append(d_counterpart)
+        counterpart_distances = np.array(counterpart_distances)
+        N = len(counterpart_distances)
+        cummulative = np.sort(counterpart_distances) * 512
+        leq_3px = cummulative[cummulative <= 3].sum() / N
+        leq_5px = cummulative[cummulative <= 5].sum() / N
+        leq_10px = cummulative[cummulative <= 10].sum() / N
         return {
             "mean": np.mean(counterpart_distances),
             "median": np.median(counterpart_distances),
             "std": np.std(counterpart_distances),
-            "n": len(counterpart_distances),
-            "nb_gt": nb_gt
+            "n": N,
+            "nb_gt": nb_gt,
+            "leq_3px": leq_3px,
+            "leq_5px": leq_5px,
+            "leq_10px": leq_10px
         }
 
 
