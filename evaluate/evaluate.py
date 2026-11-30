@@ -459,9 +459,9 @@ class PairMeanCounterpartDistanceEvaluation(Evaluation):
         counterpart_distances = np.array(counterpart_distances)
         N = len(counterpart_distances)
         cummulative = np.sort(counterpart_distances) * 512
-        leq_3px = cummulative[cummulative <= 3].sum() / N
-        leq_5px = cummulative[cummulative <= 5].sum() / N
-        leq_10px = cummulative[cummulative <= 10].sum() / N
+        leq_3px = (cummulative <= 3).sum() / N
+        leq_5px = (cummulative <= 5).sum() / N
+        leq_10px = (cummulative <= 10).sum() / N
         return {
             "mean": np.mean(counterpart_distances),
             "median": np.median(counterpart_distances),
