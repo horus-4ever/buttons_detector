@@ -98,6 +98,7 @@ def load_weights(model, weights: Path, device):
         model.load_state_dict(checkpoint["model_state_dict"])
     else:
         model.load_state_dict(checkpoint)
+    return checkpoint
 
 
 def freeze_backbone(model):
