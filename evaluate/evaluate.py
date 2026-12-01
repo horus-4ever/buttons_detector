@@ -408,7 +408,7 @@ class PairDistanceEvaluation(Evaluation):
         return {name: EvaluationResult.from_running(running) for name, running in groups.items()}
 
 
-class PairMeanCounterpartDistanceEvaluation(Evaluation):
+class PairMeanInvisibleCounterpartDistanceEvaluation(Evaluation):
     def __init__(self, distance_threshold: float, image_size: int = 512):
         self.distance_threshold = distance_threshold # the distance threshold only applies to buttons
         self.image_size = image_size
@@ -458,14 +458,14 @@ class PairMeanCounterpartDistanceEvaluation(Evaluation):
                 counterpart_distances.append(d_counterpart)
         counterpart_distances = np.array(counterpart_distances)
         N = len(counterpart_distances)
-        cummulative = np.sort(counterpart_distances) * 512
+        cummulative = np.sort(counterpart_distances) * self.image_size
         leq_3px = (cummulative <= 3).sum() / N
         leq_5px = (cummulative <= 5).sum() / N
         leq_10px = (cummulative <= 10).sum() / N
         return {
-            "mean": np.mean(counterpart_distances),
-            "median": np.median(counterpart_distances),
-            "std": np.std(counterpart_distances),
+            "mean": np.mean(counterpart_distances) * self.image_size,
+            "median": np.median(counterpart_distances) * self.image_size,
+            "std": np.std(counterpart_distances) * self.image_size,
             "n": N,
             "nb_gt": nb_gt,
             "leq_3px": leq_3px,
@@ -545,15 +545,11 @@ class PairDistanceAllEvaluation(Evaluation):
         ap_3_evaluator = PairDistanceEvaluation(distance_threshold=3.0, groups=self.groups)
         ap_5_evaluator = PairDistanceEvaluation(distance_threshold=5.0, groups=self.groups)
         ap_10_evaluator = PairDistanceEvaluation(distance_threshold=10.0, groups=self.groups)
-        mean_3_evaluator = PairMeanCounterpartDistanceEvaluation(distance_threshold=3.0)
-        mean_5_evaluator = PairMeanCounterpartDistanceEvaluation(distance_threshold=5.0)
         # launch parallel tasks
         AP_1 = ap_1_evaluator.evaluate(predictions, annotations)
         AP_3 = ap_3_evaluator.evaluate(predictions, annotations)
         AP_5 = ap_5_evaluator.evaluate(predictions, annotations)
         AP_10 = ap_10_evaluator.evaluate(predictions, annotations)
-        CM_3 = mean_3_evaluator.evaluate(predictions, annotations)
-        CM_5 = mean_5_evaluator.evaluate(predictions, annotations)
         group_names = list(group.name for group in self.groups)
         AP = self._group_mean([AP_1, AP_3, AP_5, AP_10], group_names) # type: ignore
         metrics = {
@@ -565,26 +561,24 @@ class PairDistanceAllEvaluation(Evaluation):
                 "AP": AP[name].to_dict(),
             } for name in group_names
         }
-        metrics["INVISIBLE"]["CM_3"] = CM_3 # type: ignore
-        metrics["INVISIBLE"]["CM_5"] = CM_5 # type: ignore
         return metrics
 
 
-class CounterpartDistanceAllEvaluation(Evaluation):
+class InvisibleCounterpartDistanceAllEvaluation(Evaluation):
     def __init__(self, confidence_threshold: float = 0.0):
         self.confidence_threshold = confidence_threshold
 
     @override
     def evaluate(self, predictions: list[Prediction], annotations: list[PairWrapper]):
         predictions = self.filter_confidence(predictions, self.confidence_threshold)
-        mean_3_evaluator = PairMeanCounterpartDistanceEvaluation(distance_threshold=3.0)
-        mean_5_evaluator = PairMeanCounterpartDistanceEvaluation(distance_threshold=5.0)
+        mean_3_evaluator = PairMeanInvisibleCounterpartDistanceEvaluation(distance_threshold=3.0)
+        mean_5_evaluator = PairMeanInvisibleCounterpartDistanceEvaluation(distance_threshold=5.0)
         # launch parallel tasks
-        CM_3 = mean_3_evaluator.evaluate(predictions, annotations)
-        CM_5 = mean_5_evaluator.evaluate(predictions, annotations)
+        CMD_3 = mean_3_evaluator.evaluate(predictions, annotations)
+        CMD_5 = mean_5_evaluator.evaluate(predictions, annotations)
         metrics = {}
-        metrics["CM_3"] = CM_3
-        metrics["CM_5"] = CM_5
+        metrics["CMD_3"] = CMD_3
+        metrics["CMD_5"] = CMD_5
         return metrics
 
 
