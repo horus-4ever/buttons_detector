@@ -1,6 +1,6 @@
-from .evaluate import Evaluator, PairIoUAllEvaluation, PairDistanceAllEvaluation, EvaluationGroup, InvisibleCounterpartDistanceAllEvaluation
-from model.prtr import build_model_from
-from model.utils import load_weights
+from .evaluate import Evaluator, PairDistanceAllEvaluation, EvaluationGroup, InvisibleCounterpartDistanceAllEvaluation
+from model.prtr import build_model, ModelConfig
+from model.utils import load_checkpoint
 from model.mode import Mode
 from dataformat.dataset import DatasetConfig
 from train.commons import collate_fn
@@ -16,7 +16,6 @@ import torch
 
 def init_parser():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", type=str, required=True)
     parser.add_argument("--weights", type=str, required=True)
     parser.add_argument("--dataset", type=str, required=True)
     parser.add_argument("--save", default=False, action=argparse.BooleanOptionalAction)
@@ -67,7 +66,6 @@ if __name__ == "__main__":
     parser = init_parser()
     args = parser.parse_args()
     # get the arguments
-    model_path = Path(args.model)
     weights_path = Path(args.weights)
     dataset_path = Path(args.dataset)
     device_name = args.device
@@ -76,9 +74,11 @@ if __name__ == "__main__":
     device = torch.device(device_name)
     print("Using device:", device)
     # load the model and its weights
-    model = build_model_from(model_path)
+    checkpoint = load_checkpoint(weights=weights_path, device=device)
+    model_config = ModelConfig.from_json(checkpoint["model_configuration"])
+    model = build_model(model_config)
+    model.load_state_dict(checkpoint["model_state_dict"])
     model.to(device=device)
-    checkpoint = load_weights(model, weights=weights_path, device=device)
     model.eval()
     # get the dataset
     dataset = DatasetConfig.open(config_path=dataset_path).load()
