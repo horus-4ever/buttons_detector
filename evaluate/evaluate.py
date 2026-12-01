@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 import time
 from typing import Any, Callable, override
 
+import numpy as np
 import torch
 from torchvision.ops import box_iou
 from dataformat.dataformat import *
@@ -407,6 +408,72 @@ class PairDistanceEvaluation(Evaluation):
         return {name: EvaluationResult.from_running(running) for name, running in groups.items()}
 
 
+class PairMeanInvisibleCounterpartDistanceEvaluation(Evaluation):
+    def __init__(self, distance_threshold: float, image_size: int = 512):
+        self.distance_threshold = distance_threshold # the distance threshold only applies to buttons
+        self.image_size = image_size
+
+    @override
+    def evaluate(self, predictions: list[Prediction], annotations: list[PairWrapper]):
+        counterpart_distances = []
+        # sort by highest confidence order
+        predictions = self.sort_by_confidence(predictions, ascending=False)
+        matched = torch.zeros(len(annotations), dtype=torch.bool)
+        nb_gt = sum(not ann.fastened and not ann.counterpart.visible for ann in annotations)
+        # compute the AP based on greedy matching
+        for prediction in predictions:
+            # get the annotations corresponding to the image of the prediction
+            image_ann_indices = torch.tensor([index for index, pair in enumerate(annotations) if pair.image_id == prediction.image_id])
+            pred_annotations = [pair for pair in annotations if pair.image_id == prediction.image_id]
+            if not pred_annotations: # no ground truth for this image, we skip it
+                continue
+            # get the button and counterpart centers (single tensor)
+            pred_button_center = prediction.button_box[:2] # [2]
+            pred_counterpart_center = prediction.counterpart_box[:2] # [2]
+            # get the ground truth button and counterpart centers (list of tensors)
+            gt_button_centers = torch.stack([pair.button.bbox.to_tensor()[:2] for pair in pred_annotations]) # [num_gt, 2]
+            gt_counterpart_centers = torch.stack([pair.counterpart.bbox.to_tensor()[:2] for pair in pred_annotations]) # [num_gt, 2]
+            # compute for each ground truth the distance to the predicted button and counterpart
+            distance_button = torch.linalg.vector_norm(
+                pred_button_center.unsqueeze(0) - gt_button_centers,
+                dim=1
+            ) # [num_gt]
+            distance_counterpart = torch.linalg.vector_norm(
+                pred_counterpart_center.unsqueeze(0) - gt_counterpart_centers,
+                dim=1
+            ) # [num_gt]
+            # already matched ground truths should be ignored (set to infinity)
+            distance_button[matched[image_ann_indices]] = math.inf
+            distance_counterpart[matched[image_ann_indices]] = math.inf
+            # match only if both distances for the button and the counterpart are below the threshold
+            keep = (distance_button <= self.distance_threshold / self.image_size)
+            if not keep.any():
+                continue
+            _, best_gt_index = distance_button.min(dim=0)
+            matched[image_ann_indices[best_gt_index]] = True
+            d_counterpart = distance_counterpart[best_gt_index] # we get the distance to the counterpart
+            # now we compute the running AP for the groups
+            annotation = pred_annotations[best_gt_index]
+            if not annotation.counterpart.visible and not annotation.fastened:
+                counterpart_distances.append(d_counterpart)
+        counterpart_distances = np.array(counterpart_distances)
+        N = len(counterpart_distances)
+        cummulative = np.sort(counterpart_distances) * self.image_size
+        leq_3px = (cummulative <= 3).sum() / N
+        leq_5px = (cummulative <= 5).sum() / N
+        leq_10px = (cummulative <= 10).sum() / N
+        return {
+            "mean": np.mean(counterpart_distances) * self.image_size,
+            "median": np.median(counterpart_distances) * self.image_size,
+            "std": np.std(counterpart_distances) * self.image_size,
+            "n": N,
+            "nb_gt": nb_gt,
+            "leq_3px": leq_3px,
+            "leq_5px": leq_5px,
+            "leq_10px": leq_10px
+        }
+
+
 class PairIoUAllEvaluation(Evaluation):
     """
     Runs all the evaluations based on IoU metric, at the IoU thresholds 0.5, 0.75 and 0.9.
@@ -491,9 +558,27 @@ class PairDistanceAllEvaluation(Evaluation):
                 "AP_3": AP_3[name].to_dict(), # type: ignore
                 "AP_5": AP_5[name].to_dict(), # type: ignore
                 "AP_10": AP_10[name].to_dict(), # type: ignore
-                "AP": AP[name].to_dict()
+                "AP": AP[name].to_dict(),
             } for name in group_names
         }
+        return metrics
+
+
+class InvisibleCounterpartDistanceAllEvaluation(Evaluation):
+    def __init__(self, confidence_threshold: float = 0.0):
+        self.confidence_threshold = confidence_threshold
+
+    @override
+    def evaluate(self, predictions: list[Prediction], annotations: list[PairWrapper]):
+        predictions = self.filter_confidence(predictions, self.confidence_threshold)
+        mean_3_evaluator = PairMeanInvisibleCounterpartDistanceEvaluation(distance_threshold=3.0)
+        mean_5_evaluator = PairMeanInvisibleCounterpartDistanceEvaluation(distance_threshold=5.0)
+        # launch parallel tasks
+        CMD_3 = mean_3_evaluator.evaluate(predictions, annotations)
+        CMD_5 = mean_5_evaluator.evaluate(predictions, annotations)
+        metrics = {}
+        metrics["CMD_3"] = CMD_3
+        metrics["CMD_5"] = CMD_5
         return metrics
 
 

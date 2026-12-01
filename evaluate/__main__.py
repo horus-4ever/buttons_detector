@@ -1,11 +1,12 @@
-from .evaluate import Evaluator, PairIoUAllEvaluation, PairDistanceAllEvaluation, EvaluationGroup
-from model.prtr import build_model_from
-from model.utils import load_weights
+from .evaluate import Evaluator, PairDistanceAllEvaluation, EvaluationGroup, InvisibleCounterpartDistanceAllEvaluation
+from model.prtr import build_model, ModelConfig
+from model.utils import load_checkpoint
 from model.mode import Mode
 from dataformat.dataset import DatasetConfig
 from train.commons import collate_fn
 from torch.utils.data import DataLoader
 from train.transforms import ValidationTransform
+from commons.repository import branch_infos
 
 import pprint
 import argparse
@@ -15,9 +16,9 @@ import torch
 
 def init_parser():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", type=str, required=True)
     parser.add_argument("--weights", type=str, required=True)
     parser.add_argument("--dataset", type=str, required=True)
+    parser.add_argument("--save", default=False, action=argparse.BooleanOptionalAction)
     parser.add_argument("--device", type=str, required=False, default="cuda")
     parser.add_argument("--threshold", type=float, required=False, default=0.9)
     return parser
@@ -26,7 +27,8 @@ def init_parser():
 def get_evaluation_groups():
     return [
         EvaluationGroup.VISIBLE_GROUP(),
-        EvaluationGroup.INVISIBLE_GROUP()
+        EvaluationGroup.INVISIBLE_GROUP(),
+        EvaluationGroup.FASTENED_GROUP()
     ]
 
 def get_evaluator(threshold: float = 0.9) -> Evaluator:
@@ -36,17 +38,33 @@ def get_evaluator(threshold: float = 0.9) -> Evaluator:
     evaluator = Evaluator()
     groups = get_evaluation_groups()
     evaluator.add_evaluation("distance", PairDistanceAllEvaluation(groups=groups))
-    evaluator.add_evaluation("iou", PairIoUAllEvaluation(groups=groups))
-    evaluator.add_evaluation("distance_threshold", PairDistanceAllEvaluation(confidence_threshold=threshold, groups=groups))
-    evaluator.add_evaluation("iou_threshold", PairIoUAllEvaluation(confidence_threshold=threshold, groups=groups))
+    evaluator.add_evaluation("counterpart", InvisibleCounterpartDistanceAllEvaluation())
     return evaluator
+
+
+def compute_evaluations(model, loader, evaluator, device):
+    outputs = []
+    for images, padding_mask, annotations, (W, H) in loader:
+        annotations = annotations[0] # batch size is 1 for evaluation
+        images = images.to(device, non_blocking=True)
+        padding_mask = padding_mask.to(device, non_blocking=True)
+        with torch.inference_mode(True):
+            output = model(images, padding_mask, Mode.EVALUATION)
+            outputs.append((annotations, output))
+    evaluations = evaluator.evaluate(outputs)
+    return evaluations
+
+
+def save_results(checkpoint, results, path):
+    checkpoint["new_evaluations"] = [results]
+    checkpoint["new_evaluations_git"] = branch_infos()
+    torch.save(checkpoint, path)
 
 
 if __name__ == "__main__":
     parser = init_parser()
     args = parser.parse_args()
     # get the arguments
-    model_path = Path(args.model)
     weights_path = Path(args.weights)
     dataset_path = Path(args.dataset)
     device_name = args.device
@@ -55,26 +73,19 @@ if __name__ == "__main__":
     device = torch.device(device_name)
     print("Using device:", device)
     # load the model and its weights
-    model = build_model_from(model_path)
+    checkpoint = load_checkpoint(weights=weights_path, device=device)
+    model_config = ModelConfig.from_json(checkpoint["model_configuration"])
+    model = build_model(model_config)
+    model.load_state_dict(checkpoint["model_state_dict"])
     model.to(device=device)
-    load_weights(model, weights=weights_path, device=device)
     model.eval()
     # get the dataset
     dataset = DatasetConfig.open(config_path=dataset_path).load()
-    train, val, test = dataset.to_torch_dataset()
-    train.transform = ValidationTransform(512) # type: ignore
+    _, val, test = dataset.to_torch_dataset()
     val.transform = ValidationTransform(512) # type: ignore
     test.transform = ValidationTransform(512) # type: ignore
     # now evaluate a dataset based on the dataset cache it has
     evaluator = get_evaluator(threshold=threshold)
-    train_loader = DataLoader(
-        train,
-        batch_size=1,
-        shuffle=False,
-        num_workers=8,
-        collate_fn=collate_fn,
-        pin_memory=(device.type == "cuda")
-    )
     val_loader = DataLoader(
         val,
         batch_size=1,
@@ -91,23 +102,15 @@ if __name__ == "__main__":
         collate_fn=collate_fn,
         pin_memory=(device.type == "cuda")
     )
-    for loader in (train_loader, val_loader, test_loader):
-        outputs = []
-        for images, padding_mask, annotations, (W, H) in loader:
-            annotations = annotations[0] # batch size is 1 for evaluation
-            images = images.to(device, non_blocking=True)
-            padding_mask = padding_mask.to(device, non_blocking=True)
-            with torch.inference_mode(True):
-                output = model(images, padding_mask, Mode.EVALUATION)
-                outputs.append((annotations, output))
-        evaluations = evaluator.evaluate(outputs)
-        print("#### EVALUATION ####")
-        print("~~~~ Pair Distance AP ~~~~")
-        pprint.pprint(evaluations["distance"])
-        print("~~~~ Pair IoU AP ~~~~")
-        pprint.pprint(evaluations["iou"])
-        print(f"~~~~ Pair Distance AP (>={threshold}) ~~~~")
-        pprint.pprint(evaluations["distance_threshold"])
-        print(f"~~~~ Pair IoU AP (>={threshold}) ~~~~")
-        pprint.pprint(evaluations["iou_threshold"])
-        print()
+
+    results = {}
+    results["validation"] = compute_evaluations(model, val_loader, evaluator, device)
+    results["test"] = compute_evaluations(model, test_loader, evaluator, device)
+    # display the results in the terminal
+    print("~~~ VALIDATION ~~~")
+    pprint.pprint(results["validation"])
+    print("\n~~~ TEST ~~~")
+    pprint.pprint(results["test"])
+    # now, save or not the evaluations
+    if args.save == True:
+        save_results(checkpoint, results, weights_path)
