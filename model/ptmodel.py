@@ -30,7 +30,7 @@ class PTModel:
             optimizer_state_dict=checkpoint["optimizer_state_dict"],
             scheduler_state_dict=checkpoint["scheduler_state_dict"],
             losses=checkpoint["losses"],
-            evaluations=checkpoint["evaluations"],
+            evaluations=checkpoint.get("new_evaluations", checkpoint["evaluations"]),
             model_configuration=ModelConfig.from_json(checkpoint["model_configuration"]),
             dataset_configuration=DatasetConfig.from_json(checkpoint["dataset_configuration"]),
             branch_infos=checkpoint["branch_infos"]

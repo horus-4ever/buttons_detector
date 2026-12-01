@@ -1,5 +1,7 @@
 from argparse import ArgumentParser
 from pathlib import Path
+
+import torch
 from model.ptmodel import PTModel
 from model.utils import load_checkpoint
 
@@ -21,6 +23,7 @@ def display_info(model: PTModel):
 if __name__ == "__main__":
     parser = init_parser()
     args = parser.parse_args()
-    checkpoint = load_checkpoint(args.infos)
+    checkpoint = load_checkpoint(args.infos, device=torch.device("cpu"))
     model = PTModel.from_checkpoint(checkpoint)
     display_info(model)
+    print(checkpoint.keys())

@@ -27,11 +27,11 @@ def flatten(data: list[dict]):
 
 
 def flatten_data(data: list[dict], n: int) -> Any:
-    if n == 0: return data
+    if n == 0 or type(data[0]) != dict: return data
     flattened = flatten(data)
     results = {}
     for key, value in flattened.items():
-        results[key] = flatten_data(value, n - 1)
+        results[key] = flatten_data(value, n - 1) if type(value) == list else value
     return results
 
 
