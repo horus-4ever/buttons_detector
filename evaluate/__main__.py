@@ -52,7 +52,6 @@ def compute_evaluations(model, loader, evaluator, device):
             output = model(images, padding_mask, Mode.EVALUATION)
             outputs.append((annotations, output))
     evaluations = evaluator.evaluate(outputs)
-    pprint.pprint(evaluations)
     return evaluations
 
 
