@@ -1,4 +1,4 @@
-from .evaluate import Evaluator, PairDistanceAllEvaluation, EvaluationGroup, InvisibleCounterpartDistanceAllEvaluation
+from .evaluate import Evaluator, PairDistanceAllEvaluation, EvaluationGroup, InvisibleCounterpartDistanceAllEvaluation, IndividualButtonAllEvaluation
 from model.prtr import build_model, ModelConfig
 from model.utils import load_checkpoint
 from model.mode import Mode
@@ -37,8 +37,10 @@ def get_evaluator(threshold: float = 0.9) -> Evaluator:
     """
     evaluator = Evaluator()
     groups = get_evaluation_groups()
-    evaluator.add_evaluation("distance", PairDistanceAllEvaluation(groups=groups))
+    for conf in [0, 20, 40, 50, 60, 70, 80, 90, 95, 99]:
+        evaluator.add_evaluation(f"distance_{conf}", PairDistanceAllEvaluation(confidence_threshold=conf / 100.0, groups=groups))
     evaluator.add_evaluation("counterpart", InvisibleCounterpartDistanceAllEvaluation())
+    evaluator.add_evaluation("buttons", IndividualButtonAllEvaluation())
     return evaluator
 
 
@@ -109,6 +111,11 @@ if __name__ == "__main__":
     # display the results in the terminal
     print("~~~ VALIDATION ~~~")
     pprint.pprint(results["validation"])
+
+    for conf in [0, 20, 40, 50, 60, 70, 80, 90, 95, 99]:
+        print(f"  Distance Evaluation (confidence threshold: {conf}%)")
+        pprint.pprint(results["validation"][f"distance_{conf}"]["ALL"]["F1"])
+
     print("\n~~~ TEST ~~~")
     pprint.pprint(results["test"])
     # now, save or not the evaluations
