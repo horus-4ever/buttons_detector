@@ -79,6 +79,7 @@ class EvaluationResult:
         return {
             "precision": self.precision,
             "recall": self.recall,
+            "F1": self.F1,
             "AP": self.AP
         }
 
@@ -474,6 +475,107 @@ class PairMeanInvisibleCounterpartDistanceEvaluation(Evaluation):
         }
 
 
+
+class IndividualButtonEvaluation(Evaluation):
+    """
+    Computes the non-interpolated AP, based on distance metric, at a given distance threshold.
+    """
+    
+    def __init__(self, distance_threshold: float, image_size: int = 512):
+        self.distance_threshold = distance_threshold
+        self.image_size = image_size
+
+    @override
+    def evaluate(self, predictions: list[Prediction], annotations: list[PairWrapper]):
+        evaluation = RunningEvaluation(EvaluationGroup("ALL", lambda _: True), len(annotations))
+        # sort by highest confidence order
+        predictions = self.sort_by_confidence(predictions, ascending=False)
+        matched = torch.zeros(len(annotations), dtype=torch.bool)
+        # compute the AP based on greedy matching
+        for prediction in predictions:
+            # get the annotations corresponding to the image of the prediction
+            image_ann_indices = torch.tensor([index for index, pair in enumerate(annotations) if pair.image_id == prediction.image_id])
+            pred_annotations = [pair for pair in annotations if pair.image_id == prediction.image_id]
+            if not pred_annotations: # no ground truth for this image, we skip it
+                evaluation.nb_predictions += 1
+                continue
+            # get the button and counterpart centers (single tensor)
+            pred_button_center = prediction.button_box[:2] # [2]
+            pred_counterpart_center = prediction.counterpart_box[:2] # [2]
+            # get the ground truth button and counterpart centers (list of tensors)
+            gt_button_centers = torch.stack([pair.button.bbox.to_tensor()[:2] for pair in pred_annotations]) # [num_gt, 2]
+            gt_counterpart_centers = torch.stack([pair.counterpart.bbox.to_tensor()[:2] for pair in pred_annotations]) # [num_gt, 2]
+            # compute for each ground truth the distance to the predicted button and counterpart
+            distance_button = torch.linalg.vector_norm(
+                pred_button_center.unsqueeze(0) - gt_button_centers,
+                dim=1
+            ) # [num_gt]
+            # already matched ground truths should be ignored (set to infinity)
+            distance_button[matched[image_ann_indices]] = math.inf
+            # match only if both distances for the button and the counterpart are below the threshold
+            keep = (distance_button <= self.distance_threshold / self.image_size)
+            if not keep.any():
+                evaluation.nb_predictions += 1
+                continue
+            _, best_gt_index = distance_button.min(dim=0)
+            matched[image_ann_indices[best_gt_index]] = True
+            # now we compute the running AP for the groups
+            annotation = pred_annotations[best_gt_index]
+            evaluation.nb_predictions += 1
+            evaluation.nb_matched += 1
+            evaluation.update_AP()
+        return {"ALL": EvaluationResult.from_running(evaluation)}
+
+
+class IndividualCounterpartEvaluation(Evaluation):
+    """
+    Computes the non-interpolated AP, based on distance metric, at a given distance threshold.
+    """
+    
+    def __init__(self, distance_threshold: float, image_size: int = 512):
+        self.distance_threshold = distance_threshold
+        self.image_size = image_size
+
+    @override
+    def evaluate(self, predictions: list[Prediction], annotations: list[PairWrapper]):
+        evaluation = RunningEvaluation(EvaluationGroup("ALL", lambda _: True), len(annotations))
+        # sort by highest confidence order
+        predictions = self.sort_by_confidence(predictions, ascending=False)
+        matched = torch.zeros(len(annotations), dtype=torch.bool)
+        # compute the AP based on greedy matching
+        for prediction in predictions:
+            # get the annotations corresponding to the image of the prediction
+            image_ann_indices = torch.tensor([index for index, pair in enumerate(annotations) if pair.image_id == prediction.image_id])
+            pred_annotations = [pair for pair in annotations if pair.image_id == prediction.image_id]
+            if not pred_annotations: # no ground truth for this image, we skip it
+                evaluation.nb_predictions += 1
+                continue
+            # get the button and counterpart centers (single tensor)
+            pred_counterpart_center = prediction.counterpart_box[:2] # [2]
+            # get the ground truth button and counterpart centers (list of tensors)
+            gt_counterpart_centers = torch.stack([pair.counterpart.bbox.to_tensor()[:2] for pair in pred_annotations]) # [num_gt, 2]
+            # compute for each ground truth the distance to the predicted button and counterpart
+            distance_counterpart = torch.linalg.vector_norm(
+                pred_counterpart_center.unsqueeze(0) - gt_counterpart_centers,
+                dim=1
+            ) # [num_gt]
+            # already matched ground truths should be ignored (set to infinity)
+            distance_counterpart[matched[image_ann_indices]] = math.inf
+            # match only if both distances for the button and the counterpart are below the threshold
+            keep = (distance_counterpart <= self.distance_threshold / self.image_size)
+            if not keep.any():
+                evaluation.nb_predictions += 1
+                continue
+            _, best_gt_index = distance_counterpart.min(dim=0)
+            matched[image_ann_indices[best_gt_index]] = True
+            # now we compute the running AP for the groups
+            annotation = pred_annotations[best_gt_index]
+            evaluation.nb_predictions += 1
+            evaluation.nb_matched += 1
+            evaluation.update_AP()
+        return {"ALL": EvaluationResult.from_running(evaluation)}
+
+
 class PairIoUAllEvaluation(Evaluation):
     """
     Runs all the evaluations based on IoU metric, at the IoU thresholds 0.5, 0.75 and 0.9.
@@ -579,6 +681,56 @@ class InvisibleCounterpartDistanceAllEvaluation(Evaluation):
         metrics = {}
         metrics["CMD_3"] = CMD_3
         metrics["CMD_5"] = CMD_5
+        return metrics
+
+
+class IndividualButtonAllEvaluation(Evaluation):
+    def __init__(self, confidence_threshold: float = 0.0):
+        self.confidence_threshold = confidence_threshold
+
+    @override
+    def evaluate(self, predictions: list[Prediction], annotations: list[PairWrapper]):
+        predictions = self.filter_confidence(predictions, self.confidence_threshold)
+        button_1_evaluator = IndividualButtonEvaluation(distance_threshold=1.0)
+        button_3_evaluator = IndividualButtonEvaluation(distance_threshold=3.0)
+        button_5_evaluator = IndividualButtonEvaluation(distance_threshold=5.0)
+        button_10_evaluator = IndividualButtonEvaluation(distance_threshold=10.0)
+        # launch parallel tasks
+        IND_BUTTON_1 = button_1_evaluator.evaluate(predictions, annotations)
+        IND_BUTTON_3 = button_3_evaluator.evaluate(predictions, annotations)
+        IND_BUTTON_5 = button_5_evaluator.evaluate(predictions, annotations)
+        IND_BUTTON_10 = button_10_evaluator.evaluate(predictions, annotations)
+        metrics = {
+            "IND_BUTTON_1": IND_BUTTON_1["ALL"].to_dict(),
+            "IND_BUTTON_3": IND_BUTTON_3["ALL"].to_dict(),
+            "IND_BUTTON_5": IND_BUTTON_5["ALL"].to_dict(),
+            "IND_BUTTON_10": IND_BUTTON_10["ALL"].to_dict()
+        }
+        return metrics
+
+
+class IndividualCounterpartAllEvaluation(Evaluation):
+    def __init__(self, confidence_threshold: float = 0.0):
+        self.confidence_threshold = confidence_threshold
+
+    @override
+    def evaluate(self, predictions: list[Prediction], annotations: list[PairWrapper]):
+        predictions = self.filter_confidence(predictions, self.confidence_threshold)
+        counterpart_1_evaluator = IndividualCounterpartEvaluation(distance_threshold=1.0)
+        counterpart_3_evaluator = IndividualCounterpartEvaluation(distance_threshold=3.0)
+        counterpart_5_evaluator = IndividualCounterpartEvaluation(distance_threshold=5.0)
+        counterpart_10_evaluator = IndividualCounterpartEvaluation(distance_threshold=10.0)
+        # launch parallel tasks
+        IND_COUNTERPART_1 = counterpart_1_evaluator.evaluate(predictions, annotations)
+        IND_COUNTERPART_3 = counterpart_3_evaluator.evaluate(predictions, annotations)
+        IND_COUNTERPART_5 = counterpart_5_evaluator.evaluate(predictions, annotations)
+        IND_COUNTERPART_10 = counterpart_10_evaluator.evaluate(predictions, annotations)
+        metrics = {
+            "IND_COUNTERPART_1": IND_COUNTERPART_1["ALL"].to_dict(),
+            "IND_COUNTERPART_3": IND_COUNTERPART_3["ALL"].to_dict(),
+            "IND_COUNTERPART_5": IND_COUNTERPART_5["ALL"].to_dict(),
+            "IND_COUNTERPART_10": IND_COUNTERPART_10["ALL"].to_dict()
+        }
         return metrics
 
 
