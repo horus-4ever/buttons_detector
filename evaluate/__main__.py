@@ -1,4 +1,4 @@
-from .evaluate import Evaluator, PairDistanceAllEvaluation, EvaluationGroup, InvisibleCounterpartDistanceAllEvaluation, IndividualButtonAllEvaluation
+from .evaluate import Evaluator, IndividualCounterpartAllEvaluation, PairDistanceAllEvaluation, EvaluationGroup, InvisibleCounterpartDistanceAllEvaluation, IndividualButtonAllEvaluation
 from model.prtr import build_model, ModelConfig
 from model.utils import load_checkpoint
 from model.mode import Mode
@@ -41,6 +41,7 @@ def get_evaluator(threshold: float = 0.9) -> Evaluator:
         evaluator.add_evaluation(f"distance_{conf}", PairDistanceAllEvaluation(confidence_threshold=conf / 100.0, groups=groups))
     evaluator.add_evaluation("counterpart", InvisibleCounterpartDistanceAllEvaluation())
     evaluator.add_evaluation("buttons", IndividualButtonAllEvaluation())
+    evaluator.add_evaluation("counterparts", IndividualCounterpartAllEvaluation())
     return evaluator
 
 
@@ -58,7 +59,9 @@ def compute_evaluations(model, loader, evaluator, device):
 
 
 def save_results(checkpoint, results, path):
-    checkpoint["new_evaluations"] = [results]
+    evaluations = checkpoint.get("new_evaluations", [])
+    evaluations[0].update(results)
+    checkpoint["new_evaluations"] = evaluations
     checkpoint["new_evaluations_git"] = branch_infos()
     torch.save(checkpoint, path)
 
