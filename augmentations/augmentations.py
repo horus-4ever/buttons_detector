@@ -23,6 +23,7 @@ _ROTATE_270 = Image.Transpose.ROTATE_270
 def _get_transforms_list():
     return (
         RandomMasking,
+        RandomCounterpartMasking,
         RandomFlip,
         RandomQuarterTurn,
         GaussianBlur,
@@ -263,6 +264,145 @@ class RandomMasking(Transform):
                 pair.counterpart.visible = False
             kept_pairs.append(pair)
         labels.cloth.pairs = kept_pairs
+
+
+class RandomCounterpartMasking(RandomMasking):
+    """
+    Mask randomly a part of an image with the given fill color,
+    ensuring that at least one visible counterpart becomes invisible
+    while its associated button remains visible.
+
+    min_width, max_width, min_height and max_height are between 0 and 1.
+    """
+
+    def __call__(self, image: Image.Image, labels: Annotation,) -> tuple[Image.Image, Annotation]:
+        new_labels = _clone_annotation(labels)
+        if random.random() >= self.p:
+            return image, new_labels
+        W, H = image.size
+        # get the pairs for which both components are visible
+        candidates = [
+            pair for pair in new_labels.cloth.pairs
+            if pair.button.visible and pair.counterpart.visible
+        ]
+        # there may be no visible counterparts
+        if not candidates:
+            return image, new_labels
+        random.shuffle(candidates)
+        # find a rectangle masking a counterpart without invalidating its pair
+        selected_pair = None
+        rect = None
+        for pair in candidates:
+            rect = self._get_counterpart_rectangle(pair, W, H)
+            if rect is not None:
+                selected_pair = pair
+                break
+        # no counterpart could be masked without invalidating its pair
+        if selected_pair is None:
+            return image, new_labels
+        out = image.copy()
+        draw = ImageDraw.Draw(out)
+        n_rectangles = random.randint(1, self.max_rectangles)
+        # draw the first rectangle specifically over the counterpart
+        x0, y0, x1, y1 = rect
+        draw.rectangle(
+            (x0, y0, x1 - 1, y1 - 1),
+            fill=_coerce_fill(image, self.fill),
+        )
+        self._update_labels(
+            new_labels,
+            (x0 / W, y0 / H, x1 / W, y1 / H),
+            W, H
+        )
+        # draw the remaining rectangles randomly
+        for _ in range(n_rectangles - 1):
+            erase_w = max(1, int(random.uniform(self.min_width, self.max_width) * W))
+            erase_h = max(1, int(random.uniform(self.min_height, self.max_height) * H))
+            # determine the rectangle points
+            x0 = random.randint(0, W - erase_w)
+            y0 = random.randint(0, H - erase_h)
+            x1 = x0 + erase_w
+            y1 = y0 + erase_h
+            rect = (x0, y0, x1, y1)
+            normalized_rect = (x0 / W, y0 / H, x1 / W, y1 / H)
+            # ensure that the selected pair is not invalidated
+            button_box = selected_pair.button.bbox.to_x1y1x2y2()
+            if self._box_percentage(button_box, normalized_rect) > 0.5:
+                continue
+            # draw the rectangle
+            draw.rectangle(
+                (x0, y0, x1 - 1, y1 - 1),
+                fill=_coerce_fill(image, self.fill),
+            )
+            # update the labels
+            self._update_labels(new_labels, normalized_rect, W, H)
+        return out, new_labels
+
+    def _get_counterpart_rectangle(self, pair, W, H):
+        """
+        Generate a random masking rectangle containing the counterpart
+        without invalidating the associated pair.
+
+        Return None if no suitable rectangle can be generated.
+        """
+        counterpart_box = pair.counterpart.bbox.to_x1y1x2y2()
+        button_box = pair.button.bbox.to_x1y1x2y2()
+        if _box_area(counterpart_box) <= 0.:
+            return None
+        # convert the counterpart bounding box to pixel coordinates
+        c_x0 = math.floor(counterpart_box[0] * W)
+        c_y0 = math.floor(counterpart_box[1] * H)
+        c_x1 = math.ceil(counterpart_box[2] * W)
+        c_y1 = math.ceil(counterpart_box[3] * H)
+        # ensure that the rectangle is large enough to contain the counterpart
+        min_erase_w = max(1, int(self.min_width * W), c_x1 - c_x0)
+        min_erase_h = max(1, int(self.min_height * H), c_y1 - c_y0)
+        max_erase_w = int(self.max_width * W)
+        max_erase_h = int(self.max_height * H)
+        if min_erase_w > max_erase_w or min_erase_h > max_erase_h:
+            return None
+        # randomly determine the rectangle dimensions
+        erase_w = random.randint(min_erase_w, max_erase_w)
+        erase_h = random.randint(min_erase_h, max_erase_h)
+        # if the random rectangle invalidates the pair,
+        # try again with the smallest allowed rectangle
+        for erase_w, erase_h in (
+            (erase_w, erase_h),
+            (min_erase_w, min_erase_h)
+        ):
+            # determine the possible rectangle positions
+            # such that the counterpart is entirely contained
+            min_x0 = max(0, c_x1 - erase_w)
+            max_x0 = min(c_x0, W - erase_w)
+            min_y0 = max(0, c_y1 - erase_h)
+            max_y0 = min(c_y0, H - erase_h)
+            if min_x0 > max_x0 or min_y0 > max_y0:
+                continue
+            # first try a random position, then the extreme positions
+            positions = [
+                (random.randint(min_x0, max_x0),
+                 random.randint(min_y0, max_y0)),
+                (min_x0, min_y0),
+                (min_x0, max_y0),
+                (max_x0, min_y0),
+                (max_x0, max_y0)
+            ]
+            for x0, y0 in positions:
+                x1 = x0 + erase_w
+                y1 = y0 + erase_h
+                normalized_rect = (
+                    x0 / W, y0 / H,
+                    x1 / W, y1 / H
+                )
+                # ensure that the counterpart is masked
+                if self._box_percentage(counterpart_box, normalized_rect) <= 0.5:
+                    continue
+                # ensure that the button remains visible
+                if self._box_percentage(button_box, normalized_rect) > 0.5:
+                    continue
+                return (x0, y0, x1, y1)
+        return None
+
 
 # ---------------------------------------------------------------------------
 # Other Transforms
