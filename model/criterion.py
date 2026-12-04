@@ -54,6 +54,7 @@ class HungarianMatcher(nn.Module):
             tgt_labels = targets[b]["labels"]     # [num_gt] number of ground-truth buttons (2, 3, 4, 5, 6, 7)
             tgt_buttons = targets[b]["buttons"]    # [num_gt, 4]
             tgt_holes = targets[b]["counterparts"]   # [num_gt, 4]
+            tgt_invisible = ~targets[b]["counterpart_visibility"].bool() # [num_gt]
 
             if tgt_buttons.numel() == 0:
                 indices.append((
@@ -80,6 +81,7 @@ class HungarianMatcher(nn.Module):
                 pred_holes[b][:, None, :], # [Q, 1, 4]
                 tgt_holes[None, :, :], # [1, N, 4]
             ) # [Q, N]
+            giou_counterparts[:, tgt_invisible] = 0.0
             cost_giou = -(giou_buttons + giou_counterparts)
             # total cost
             C = self.cost_class * cost_class + self.cost_coord * (cost_coord + cost_hole) + self.cost_giou * cost_giou
@@ -212,10 +214,13 @@ class SetCriterion(nn.Module):
         """
         Compute the GIoU loss.
         """
+        if pred_counterpart_coords.shape[0] == 0:
+            giou_counterparts_loss = pred_counterpart_coords.sum() * 0.0
+        else:
+            giou_counterparts = compute_giou(pred_counterpart_coords, target_counterpart_coords)
+            giou_counterparts_loss = (1 - giou_counterparts).mean()
         giou_buttons = compute_giou(pred_button_coords, target_button_coords)
         giou_buttons_loss = (1 - giou_buttons).mean()
-        giou_counterparts = compute_giou(pred_counterpart_coords, target_counterpart_coords)
-        giou_counterparts_loss = (1 - giou_counterparts).mean()
         # the pair GIoU loss is the sum of both components losses
         giou_loss = giou_buttons_loss + giou_counterparts_loss
         return {
