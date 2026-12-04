@@ -144,22 +144,24 @@ class PRTR(nn.Module):
         class_head_input = hs.mean(dim=2) # take the mean over RpQ
         pred_logits = self.class_head(class_head_input) # [B, num_queries, num_classes+1]
         # for the buttons we of course need to keep by RpQ
-        # [B, query_len, RpQ, 4]
-        deltas = self.pred_head(hs) # [B, Q, RpQ, 4]
-        # expand the reference points -> [Q, 2] -> [1, Q, 1, 2]
-        reference_points_exp = reference_points[None, :, None, :]
+        # [B, query_len // 2, RpQ, 4]
+        deltas = self.pred_head(hs) # [B, Q // 2, RpQ, 4]
+        # expand the reference points -> [Q, 2] -> [B, Q, 2]
+        reference_points_exp = reference_points[None, :, :].expand(B, Q, 2).contiguous()
+        # [B, Q, 2] -> [B, Q // 2, RpQ, 2]
+        reference_points_exp = reference_points_exp.view(B, Q // 2, self.refpoints_embed.num_embeddings, 2)
         # take the button centers, which are the first two coordinates
-        centers = deltas[..., :2] # [B, Q, RpQ, 2]
-        pred_centers = (inverse_sigmoid(reference_points_exp) + centers).sigmoid()  # [B, Q, RpQ, 2]
+        centers = deltas[..., :2] # [B, Q // 2, RpQ, 2]
+        pred_centers = (inverse_sigmoid(reference_points_exp) + centers).sigmoid()  # [B, Q // 2, RpQ, 2]
         # NOTE: END ABLATION
         # now the width and height is given by the last two coordinates
-        pred_wh = deltas[..., 2:].sigmoid()  # [B, Q, RpQ, 2]
-        pred_boxes = torch.cat([pred_centers, pred_wh], dim=-1)  # [B, Q, RpQ, 4]
+        pred_wh = deltas[..., 2:].sigmoid()  # [B, Q // 2, RpQ, 2]
+        pred_boxes = torch.cat([pred_centers, pred_wh], dim=-1)  # [B, Q // 2, RpQ, 4]
 
         if mode == Mode.DEBUG:
             return {
                 "pred_logits": pred_logits, # [B, num_queries, num_classes+1]
-                "pred_boxes": pred_boxes, # [B, Q, RpQ, 4]
+                "pred_boxes": pred_boxes, # [B, Q // 2, RpQ, 4]
                 "encoder_attn_maps": encoder_attn_maps, # encoder_layers * [batch, sum_l(Hl * Wl), heads, num_levels, num_points]
                 "encoder_sampling_locations": encoder_sampling_locations, # [batch, sum_l(Hl * Wl), heads, num_levels, num_points, 2]
                 "decoder_attn_maps": decoder_attn_maps, # decoder_layers * [batch, num_queries * RpQ, heads, num_levels, num_points]
