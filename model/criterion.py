@@ -154,10 +154,13 @@ class SetCriterion(nn.Module):
         matched_counterparts_coords = []
         matched_button_target = []
         matched_counterparts_target = []
+        visibility_counterparts = []
         # get the matched button and counterpart predictions from the Hungarian Matcher indices
+        # NOTE: ABLATION we ignore the cases where the counterpart is invisible
         for b, (src_idx, tgt_idx) in enumerate(indices):
             if len(src_idx) == 0:
                 continue
+            visibility_counterparts.append(targets[b]["counterpart_visibility"][tgt_idx])
             matched_button_coords.append(src_button_coords[b, src_idx])
             matched_counterparts_coords.append(src_counterparts_coords[b, src_idx])
             matched_button_target.append(targets[b]["buttons"][tgt_idx].to(src_coords.device))
@@ -168,14 +171,25 @@ class SetCriterion(nn.Module):
             L1_losses = self._null_L1_loss(src_coords.device)
             GIoU_losses = self._null_GIoU_loss(src_coords.device)
         else:
+            # [B, Q]
+            visibility_counterparts = torch.cat(visibility_counterparts)
+            # [B, Q] -> [B * Q]
+            visibility_counterparts = visibility_counterparts.reshape(-1)
+            keep_visible = visibility_counterparts.to(src_coords.device).bool()
             # put the tensors in the right size
             matched_button_coords = torch.cat(matched_button_coords, dim=0) # [B * Q, 4]
             matched_counterparts_coords = torch.cat(matched_counterparts_coords, dim=0) # [B * Q, 4]
-            matched_button_target = torch.cat(matched_button_target, dim=0)
-            matched_counterparts_target = torch.cat(matched_counterparts_target, dim=0)
+            matched_button_target = torch.cat(matched_button_target, dim=0) # [B * Q, 4]
+            matched_counterparts_target = torch.cat(matched_counterparts_target, dim=0) # [B * Q, 4]
             # now we compute both the L1 loss and the GIoU loss
             L1_losses = self.L1_loss(matched_button_coords, matched_button_target, matched_counterparts_coords, matched_counterparts_target)
-            GIoU_losses = self.GIoU_loss(matched_button_coords, matched_button_target, matched_counterparts_coords, matched_counterparts_target)
+            # keep only visible counterparts for the GIoU loss
+            GIoU_losses = self.GIoU_loss(
+                matched_button_coords,
+                matched_button_target,
+                matched_counterparts_coords[keep_visible],
+                matched_counterparts_target[keep_visible]
+            )
         pair_losses.update(L1_losses)
         pair_losses.update(GIoU_losses)
         return pair_losses
