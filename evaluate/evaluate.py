@@ -137,7 +137,7 @@ class PairWrapper:
 class Prediction:
     BOX_FORMAT = "cxcywh"
 
-    def __init__(self, button_box, counterpart_box, confidence, image_id):
+    def __init__(self, button_box, counterpart_box, confidence, image_id, query_id):
         """
         Represents a single prediction of the model.
           button_box: cxcywh
@@ -147,6 +147,7 @@ class Prediction:
         self.counterpart_box = counterpart_box # cxcywh
         self.confidence = confidence
         self.image_id = image_id
+        self.query_id = query_id
 
     @classmethod
     def from_outputs(cls, outputs: dict, image_id) -> list["Prediction"]:
@@ -158,13 +159,14 @@ class Prediction:
         object_boxes = pred_boxes[0] # [Q, RpQ, 4]
         # for each prediction of the batch
         predictions = []
-        for conf, pred in zip(confidence, object_boxes):
+        for query_id, (conf, pred) in enumerate(zip(confidence, object_boxes)):
             button_box, counterpart_box = pred # [RpQ, 4]
             prediction = cls(
                 button_box=button_box,
                 counterpart_box=counterpart_box,
                 confidence=conf.item(),
-                image_id=image_id
+                image_id=image_id,
+                query_id=query_id
             )
             predictions.append(prediction)
         return predictions
@@ -268,6 +270,15 @@ class Evaluation(abc.ABC):
     def _group_increment_predictions(self, groups: dict[str, RunningEvaluation]):
         for running in groups.values():
             running.nb_predictions += 1
+
+
+class AttentionEvaluation(abc.ABC):
+    def __init__(self, confidence_threshold: float = 0.0):
+        self.confidence_threshold = confidence_threshold
+
+    @abc.abstractmethod
+    def evaluate(self, outputs: list[tuple[Annotation, dict]]) -> Any:
+        pass
 
 
 class PairIoUEvaluation(Evaluation):
@@ -734,15 +745,73 @@ class IndividualCounterpartAllEvaluation(Evaluation):
         return metrics
 
 
+class DecoderAttentionEvaluation(AttentionEvaluation):
+    """
+    We get the mean distance between the predicted button and the sampling locations, weighted by the attention weights.
+    The same is done for the predicted counterpart.
+    """
+
+    def __init__(self, confidence_threshold: float = 0.9):
+        self.confidence_threshold = confidence_threshold
+
+    def _compute_image_mean_distance(self, outputs):
+        predictions = Prediction.from_outputs(outputs, image_id="<UNKNOWN>")
+        sampling_locations = outputs["decoder_sampling_locations"].detach().cpu() # [B, 2 * Q, n_heads, n_levels, n_points, 2]
+        attn_weights = outputs["decoder_attn_maps"].detach().cpu() # [B, 2 * Q, n_heads, n_levels, n_points]
+        B, Q2, n_heads, n_levels, n_points, _ = sampling_locations.shape
+        sampling_locations = sampling_locations.reshape(B, Q2, n_heads * n_levels * n_points, 2)[0] # [2 * Q, n_heads * n_levels * n_points, 2]
+        attn_weights = attn_weights.reshape(B, Q2, n_heads * n_levels * n_points)[0] # [2 * Q, n_heads * n_levels * n_points]
+        # compute the distances
+        button_distances = []
+        counterpart_distances = []
+        for prediction in predictions:
+            if prediction.confidence < self.confidence_threshold:
+                continue
+            button_sampling_locations = sampling_locations[2 * prediction.query_id] # [n_heads * n_levels * n_points, 2]
+            button_center = prediction.button_box[:2] # [2]
+            button_distance = torch.linalg.vector_norm(button_sampling_locations - button_center.unsqueeze(0), dim=1, ord=2) # [n_heads * n_levels * n_points]
+            button_distance = button_distance * attn_weights[2 * prediction.query_id] # [n_heads * n_levels * n_points]
+            counterpart_sampling_locations = sampling_locations[2 * prediction.query_id + 1] # [n_heads * n_levels * n_points, 2]
+            counterpart_center = prediction.counterpart_box[:2] # [2]
+            counterpart_distance = torch.linalg.vector_norm(counterpart_sampling_locations - counterpart_center.unsqueeze(0), dim=1, ord=2) # [n_heads * n_levels * n_points]
+            counterpart_distance = counterpart_distance * attn_weights[2 * prediction.query_id + 1] # [n_heads * n_levels * n_points]
+            button_distances.append(button_distance)
+            counterpart_distances.append(counterpart_distance)
+        all_buttons_weights = attn_weights[[2 * prediction.query_id for prediction in predictions]] # [n_predictions, n_heads * n_levels * n_points]
+        all_counterparts_weights = attn_weights[[2 * prediction.query_id + 1 for prediction in predictions]] # [n_predictions, n_heads * n_levels * n_points]
+        button_distances = torch.stack(button_distances)
+        counterpart_distances = torch.stack(counterpart_distances)
+        # now compute the mean
+        mean_button_distance = (button_distances * all_buttons_weights).sum() / all_buttons_weights.sum()
+        mean_counterpart_distance = (counterpart_distances * all_counterparts_weights).sum() / all_counterparts_weights.sum()
+        return mean_button_distance.item(), mean_counterpart_distance.item()
+
+    def evaluate(self, outputs: list[tuple[Annotation, dict]]) -> dict:
+        mean_button_distances = []
+        mean_counterpart_distances = []
+        for _, output in outputs:
+            mean_button_distance, mean_counterpart_distance = self._compute_image_mean_distance(output)
+            mean_button_distances.append(mean_button_distance)
+            mean_counterpart_distances.append(mean_counterpart_distance)
+        return {
+            "mean_button_distance": sum(mean_button_distances) / len(mean_button_distances),
+            "mean_counterpart_distance": sum(mean_counterpart_distances) / len(mean_counterpart_distances)
+        }
+
+
 class Evaluator:
     """
     Evaluates a model on a given dataset.
     """
     def __init__(self):
         self.evaluations = {}
+        self.attn_evaluations = {}
 
     def add_evaluation(self, name: str, evaluation: Evaluation):
         self.evaluations[name] = evaluation
+
+    def add_attn_evaluation(self, name: str, evaluation: AttentionEvaluation):
+        self.attn_evaluations[name] = evaluation
 
     def evaluate(self, outputs: list[tuple[Annotation, dict]]):
         # collect all pairs in a list
@@ -759,6 +828,9 @@ class Evaluator:
         for i, (name, evaluation) in enumerate(self.evaluations.items()):
             print(f"\r\033[2K  - COMPUTING EVALUATIONS: [{i + 1:<4} / {n_evaluations}]", end="", flush=True)
             results[name] = evaluation.evaluate(all_predictions, all_pairs)
+        for i, (name, evaluation) in enumerate(self.attn_evaluations.items()):
+            print(f"\r\033[2K  - COMPUTING ATTENTION EVALUATIONS: [{i + 1:<4} / {len(self.attn_evaluations)}]", end="", flush=True)
+            results[name] = evaluation.evaluate(outputs)
         elapsed = (time.time_ns() - start_time) / 1e9
         print(f" ({elapsed:.4f}s)")
         return results

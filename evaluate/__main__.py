@@ -52,7 +52,9 @@ def compute_evaluations(model, loader, evaluator, device):
         images = images.to(device, non_blocking=True)
         padding_mask = padding_mask.to(device, non_blocking=True)
         with torch.inference_mode(True):
-            output = model(images, padding_mask, Mode.EVALUATION)
+            output = model(images, padding_mask, Mode.DEBUG)
+            del output["encoder_attn_maps"]
+            del output["encoder_sampling_locations"]
             outputs.append((annotations, output))
     evaluations = evaluator.evaluate(outputs)
     return evaluations
