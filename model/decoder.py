@@ -149,35 +149,20 @@ class DecoderLayer(nn.Module):
         B, Q, RQP, C = input.size()
         # [B, num_queries, RpQ, embed_dim] -> [B, RpQ * num_queries, embed_dim]
         input = input.view(B, Q * RQP, C)
-        # computes k and q for queries attention
-        # [B, RpQ * num_queries, embed_dim]
-        k_queries = q_queries = self.with_queries_embed(input, query_embed, refpoints_embed)
-        v_queries = input
-        # compute self-attention on queries and dropout
-        queries_attention_out, queries_attention_weights = self.queries_attention(
-            q_queries, k_queries, v_queries,
-            key_padding_mask=None,
-            need_weights=True
-        )
-        queries_attention_out = self.dropout1(queries_attention_out)
-        # add and normalize
-        # add_norm_out: [B, num_queries * RpQ, embed_dim]
-        add_norm_out = input + queries_attention_out
-        add_norm_out = self.norm1(add_norm_out)
 
-        # now, the decoder part
+        # NOTE ~~~~~~~ ABLATION: reverse ~~~~~~~
+        # reverse self-attention and memory attention
+        # NOTE ~~~~~~~ ABLATION: reverse ~~~~~~~
         # computes v, k and q for memory attention
         v_memory = memory # [B, query_len, embed_dim]
         # [B, num_queries * RqP, embed_dim]
-        q_memory = self.with_queries_embed(add_norm_out, query_embed, refpoints_embed)
+        q_memory = self.with_queries_embed(input, query_embed, refpoints_embed)
         # resize the reference_points to the right size
-        # NOTE: BEGIN ABLATION
         # [Q, 2] -> [Q * RpQ, 2]
         reference_points = reference_points.repeat_interleave(self.num_ref_points_per_query, dim=0)
         # [Q * RpQ, 2] -> [batch, Q * RpQ, num_levels, 2]
         reference_points = reference_points[None, :, None, :].expand(B, Q * self.num_ref_points_per_query, self.num_levels, 2)
-        # NOTE: END ABLATION
-        # compute self-attention
+        # compute memory attention
         memory_attention_out, memory_attention_weights, memory_attention_sampling_locations = self.memory_attention(
             query=q_memory, # [B, num_queries * RpQ, embed_dim]
             reference_points=reference_points, # [batch, Q * RpQ, num_levels, 2]
@@ -192,8 +177,27 @@ class DecoderLayer(nn.Module):
         # add_norm_out: [B, num_queries * RpQ, embed_dim]
         # memory_attention_out: [B, Q * RpQ, embed_dim]
         # [B, num_queries * RpQ, embed_dim]
-        add_norm_out = add_norm_out + memory_attention_out
+        add_norm_out = input + memory_attention_out
         add_norm_out = self.norm2(add_norm_out)
+
+
+        # now the self-attention
+        # computes k and q for queries attention
+        # [B, RpQ * num_queries, embed_dim]
+        k_queries = q_queries = self.with_queries_embed(add_norm_out, query_embed, refpoints_embed)
+        v_queries = add_norm_out
+        # compute self-attention on queries and dropout
+        queries_attention_out, queries_attention_weights = self.queries_attention(
+            q_queries, k_queries, v_queries,
+            key_padding_mask=None,
+            need_weights=True
+        )
+        queries_attention_out = self.dropout1(queries_attention_out)
+        # add and normalize
+        # add_norm_out: [B, num_queries * RpQ, embed_dim]
+        add_norm_out = add_norm_out + queries_attention_out
+        add_norm_out = self.norm1(add_norm_out)
+
         # ffn
         ffn_out = self.ffn(add_norm_out)
         ffn_out = self.dropout3(ffn_out)
