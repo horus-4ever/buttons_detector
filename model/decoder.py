@@ -50,11 +50,12 @@ class Decoder(nn.Module):
         """
         decoder_attn_weights = []
         decoder_sampling_locations = []
+        queries_attention_weights = []
         # loop over the decoder layers
         B, Q, C = input.size()
         output = input[:, :, None, :].expand(B, Q, self.num_ref_points_per_query, C).contiguous()
         for layer in self.layers:
-            output, attn_weights, sampling_locations = layer(
+            output, attn_weights, sampling_locations, queries_layer_attention_weights = layer(
                 input=output,
                 memory=memory,
                 reference_points=reference_points,
@@ -65,10 +66,11 @@ class Decoder(nn.Module):
             )
             decoder_attn_weights.append(attn_weights)
             decoder_sampling_locations.append(sampling_locations)
+            queries_attention_weights.append(queries_layer_attention_weights)
         # decoder_attn_weights: decoder_layers * [batch, query_len, heads, num_levels, num_points]
         # normalize and return
         output = self.norm(output)
-        return output, decoder_attn_weights, decoder_sampling_locations
+        return output, decoder_attn_weights, decoder_sampling_locations, queries_attention_weights
 
 
 class DecoderLayer(nn.Module):
@@ -152,10 +154,11 @@ class DecoderLayer(nn.Module):
         k_queries = q_queries = self.with_queries_embed(input, query_embed, refpoints_embed)
         v_queries = input
         # compute self-attention on queries and dropout
-        queries_attention_out = self.queries_attention(
+        queries_attention_out, queries_attention_weights = self.queries_attention(
             q_queries, k_queries, v_queries,
-            key_padding_mask=None
-        )[0]
+            key_padding_mask=None,
+            need_weights=True
+        )
         queries_attention_out = self.dropout1(queries_attention_out)
         # add and normalize
         # add_norm_out: [B, num_queries * RpQ, embed_dim]
@@ -198,4 +201,4 @@ class DecoderLayer(nn.Module):
         result = add_norm_out + ffn_out
         result = self.norm3(result) # [B, Q * RpQ, embed_dim]
         result = result.view(B, Q, self.num_ref_points_per_query, C)
-        return result, memory_attention_weights, memory_attention_sampling_locations
+        return result, memory_attention_weights, memory_attention_sampling_locations, queries_attention_weights

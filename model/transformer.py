@@ -111,7 +111,7 @@ class DeformableTransformer(nn.Module):
         # NOTE: END ABLATION
         # [Q, 2]
         reference_points = self.proj_reference_points(object_embed).sigmoid()
-        result, decoder_attn_maps, decoder_sampling_locations = self.decoder(
+        result, decoder_attn_maps, decoder_sampling_locations, queries_attention_weights = self.decoder(
             input=object_queries, # [B, num_queries, embed_dim]
             memory=memory, # [B, sum_l(Hl * Wl), embed_dim]
             reference_points=reference_points, # NOTE: ABLATION [query_len, 2]
@@ -122,4 +122,4 @@ class DeformableTransformer(nn.Module):
         )
         # decoder_attn_weights: decoder_layers * [batch, query_len * RqP, heads, num_levels, num_points]
         # result: [B, Q, RpQ, embed_dim]
-        return result, encoder_attention_weights, decoder_attn_maps, spatial_shapes, encoder_sampling_locations, decoder_sampling_locations, reference_points
+        return result, encoder_attention_weights, decoder_attn_maps, spatial_shapes, encoder_sampling_locations, decoder_sampling_locations, queries_attention_weights, reference_points
