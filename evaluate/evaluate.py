@@ -73,6 +73,8 @@ class EvaluationResult:
 
     @property
     def F1(self) -> float:
+        if self.precision + self.recall == 0:
+            return 0
         return 2 * (self.precision * self.recall) / (self.precision + self.recall)
 
     def to_dict(self):
@@ -224,6 +226,24 @@ class MetricCollection:
     def average_F1(self) -> float:
         return sum(m.F1 for m in self.data) / len(self.data)
 
+
+def flatten(data):
+    results = {}
+    for elem in data:
+        for key, value in elem.items():
+            if key not in results:
+                results[key] = []
+            results[key].append(value)
+    return results
+
+
+def flatten_data(data, reduce) -> Any:
+    if len(data) == 0 or not isinstance(data[0], dict): return reduce(data)
+    flattened = flatten(data)
+    results = {}
+    for key, value in flattened.items():
+        results[key] = flatten_data(value, reduce)
+    return results
 
 
 class Evaluation(abc.ABC):
@@ -756,8 +776,8 @@ class DecoderAttentionEvaluation(AttentionEvaluation):
 
     def _compute_image_mean_distance(self, outputs):
         predictions = Prediction.from_outputs(outputs, image_id="<UNKNOWN>")
-        sampling_locations = outputs["decoder_sampling_locations"].detach().cpu() # [B, 2 * Q, n_heads, n_levels, n_points, 2]
-        attn_weights = outputs["decoder_attn_maps"].detach().cpu() # [B, 2 * Q, n_heads, n_levels, n_points]
+        sampling_locations = outputs["decoder_sampling_locations"][-1].detach().cpu() # [B, 2 * Q, n_heads, n_levels, n_points, 2]
+        attn_weights = outputs["decoder_attn_maps"][-1].detach().cpu() # [B, 2 * Q, n_heads, n_levels, n_points]
         B, Q2, n_heads, n_levels, n_points, _ = sampling_locations.shape
         sampling_locations = sampling_locations.reshape(B, Q2, n_heads * n_levels * n_points, 2)[0] # [2 * Q, n_heads * n_levels * n_points, 2]
         attn_weights = attn_weights.reshape(B, Q2, n_heads * n_levels * n_points)[0] # [2 * Q, n_heads * n_levels * n_points]
@@ -765,8 +785,6 @@ class DecoderAttentionEvaluation(AttentionEvaluation):
         button_distances = []
         counterpart_distances = []
         for prediction in predictions:
-            if prediction.confidence < self.confidence_threshold:
-                continue
             button_sampling_locations = sampling_locations[2 * prediction.query_id] # [n_heads * n_levels * n_points, 2]
             button_center = prediction.button_box[:2] # [2]
             button_distance = torch.linalg.vector_norm(button_sampling_locations - button_center.unsqueeze(0), dim=1, ord=2) # [n_heads * n_levels * n_points]
@@ -782,11 +800,14 @@ class DecoderAttentionEvaluation(AttentionEvaluation):
         button_distances = torch.stack(button_distances)
         counterpart_distances = torch.stack(counterpart_distances)
         # now compute the mean
+        keep_indices = torch.tensor([pred.confidence >= self.confidence_threshold for pred in predictions], dtype=torch.bool)
+        all_buttons_weights[~keep_indices] = 0.0
+        all_counterparts_weights[~keep_indices] = 0.0
         mean_button_distance = (button_distances * all_buttons_weights).sum() / all_buttons_weights.sum()
         mean_counterpart_distance = (counterpart_distances * all_counterparts_weights).sum() / all_counterparts_weights.sum()
         return mean_button_distance.item(), mean_counterpart_distance.item()
 
-    def evaluate(self, outputs: list[tuple[Annotation, dict]]) -> dict:
+    def _memory_attn_evaluations(self, outputs: list[tuple[Annotation, dict]]) -> dict:
         mean_button_distances = []
         mean_counterpart_distances = []
         for _, output in outputs:
@@ -796,6 +817,58 @@ class DecoderAttentionEvaluation(AttentionEvaluation):
         return {
             "mean_button_distance": sum(mean_button_distances) / len(mean_button_distances),
             "mean_counterpart_distance": sum(mean_counterpart_distances) / len(mean_counterpart_distances)
+        }
+
+    def _self_attn_single_evaluation(self, outputs):
+        predictions = Prediction.from_outputs(outputs, image_id="<UNKNOWN>")
+        queries_attn_weights = outputs["queries_attention_weights"]
+        n_levels, *_ = queries_attn_weights.size()
+        results = {}
+        for level in range(n_levels):
+            layer_results = {}
+            queries_attention_maps = queries_attn_weights[level][0].detach().float().cpu()
+            # rearrange the attention maps to have first all the button queries and then all the counterpart queries
+            n = queries_attention_maps.shape[-1]
+            indices = torch.cat([
+                torch.arange(0, n, 2),
+                torch.arange(1, n, 2),
+            ]).to(queries_attention_maps.device)
+            queries_attention_maps = (
+                queries_attention_maps[indices][:, indices]
+            )
+            # average across attention heads if necessary
+            if queries_attention_maps.ndim == 3:
+                queries_attention_maps = queries_attention_maps.mean(dim=0)
+
+            pred_indices = torch.tensor([pred.query_id for pred in predictions if pred.confidence >= self.confidence_threshold])
+            n_predictions = len(pred_indices)
+            # now sum for the counterpart queries
+            button_to_button = queries_attention_maps[:n // 2, :n // 2].sum(dim=0)
+            counterpart_to_button = queries_attention_maps[:n // 2, n // 2:].sum(dim=0)
+            counterpart_to_counterpart = queries_attention_maps[n // 2:, n // 2:].sum(dim=0)
+            _, b_to_b_indices = button_to_button.topk(n_predictions, largest=True, sorted=True)
+            _, c_to_b_indices = counterpart_to_button.topk(n_predictions, largest=True, sorted=True)
+            _, c_to_c_indices = counterpart_to_counterpart.topk(n_predictions, largest=True, sorted=True)
+            b_to_b_overlap = torch.isin(pred_indices, b_to_b_indices).sum().item()
+            c_to_b_overlap = torch.isin(pred_indices, c_to_b_indices).sum().item()
+            c_to_c_overlap = torch.isin(pred_indices, c_to_c_indices).sum().item()
+            layer_results["b2b_overlap"] = (b_to_b_overlap / n_predictions)
+            layer_results["c2b_overlap"] = (c_to_b_overlap / n_predictions)
+            layer_results["c2c_overlap"] = (c_to_c_overlap / n_predictions)
+            results[f"layer_{level}"] = layer_results
+        return results
+
+    def _self_attn_evaluations(self, outputs: list[tuple[Annotation, dict]]):
+        results = []
+        for output in outputs:
+            single_results = self._self_attn_single_evaluation(output)
+            results.append(single_results)
+        results = flatten_data(results, reduce=torch.mean)
+
+    def evaluate(self, outputs: list[tuple[Annotation, dict]]) -> dict:
+        return {
+            "mem_attn": self._memory_attn_evaluations(outputs),
+            "self_attn": self._self_attn_evaluations(outputs)
         }
 
 

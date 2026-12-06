@@ -1,4 +1,4 @@
-from .evaluate import Evaluator, IndividualCounterpartAllEvaluation, PairDistanceAllEvaluation, EvaluationGroup, InvisibleCounterpartDistanceAllEvaluation, IndividualButtonAllEvaluation
+from .evaluate import DecoderAttentionEvaluation, Evaluator, IndividualCounterpartAllEvaluation, PairDistanceAllEvaluation, EvaluationGroup, InvisibleCounterpartDistanceAllEvaluation, IndividualButtonAllEvaluation
 from model.prtr import build_model, ModelConfig
 from model.utils import load_checkpoint
 from model.mode import Mode
@@ -42,6 +42,7 @@ def get_evaluator(threshold: float = 0.9) -> Evaluator:
     evaluator.add_evaluation("counterpart", InvisibleCounterpartDistanceAllEvaluation())
     evaluator.add_evaluation("buttons", IndividualButtonAllEvaluation())
     evaluator.add_evaluation("counterparts", IndividualCounterpartAllEvaluation())
+    evaluator.add_attn_evaluation("decoder_attn", DecoderAttentionEvaluation())
     return evaluator
 
 
