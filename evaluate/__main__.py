@@ -1,4 +1,4 @@
-from .evaluate import Evaluator, IndividualCounterpartAllEvaluation, PairDistanceAllEvaluation, EvaluationGroup, InvisibleCounterpartDistanceAllEvaluation, IndividualButtonAllEvaluation
+from .evaluate import DecoderAttentionEvaluation, Evaluator, IndividualCounterpartAllEvaluation, PairDistanceAllEvaluation, EvaluationGroup, InvisibleCounterpartDistanceAllEvaluation, IndividualButtonAllEvaluation
 from model.prtr import build_model, ModelConfig
 from model.utils import load_checkpoint
 from model.mode import Mode
@@ -42,6 +42,7 @@ def get_evaluator(threshold: float = 0.9) -> Evaluator:
     evaluator.add_evaluation("counterpart", InvisibleCounterpartDistanceAllEvaluation())
     evaluator.add_evaluation("buttons", IndividualButtonAllEvaluation())
     evaluator.add_evaluation("counterparts", IndividualCounterpartAllEvaluation())
+    evaluator.add_attn_evaluation("decoder_attn", DecoderAttentionEvaluation())
     return evaluator
 
 
@@ -52,7 +53,9 @@ def compute_evaluations(model, loader, evaluator, device):
         images = images.to(device, non_blocking=True)
         padding_mask = padding_mask.to(device, non_blocking=True)
         with torch.inference_mode(True):
-            output = model(images, padding_mask, Mode.EVALUATION)
+            output = model(images, padding_mask, Mode.DEBUG)
+            del output["encoder_attn_maps"]
+            del output["encoder_sampling_locations"]
             outputs.append((annotations, output))
     evaluations = evaluator.evaluate(outputs)
     return evaluations
@@ -112,15 +115,15 @@ if __name__ == "__main__":
     results["validation"] = compute_evaluations(model, val_loader, evaluator, device)
     results["test"] = compute_evaluations(model, test_loader, evaluator, device)
     # display the results in the terminal
-    print("~~~ VALIDATION ~~~")
-    pprint.pprint(results["validation"])
-
-    for conf in [0, 20, 40, 50, 60, 70, 80, 90, 95, 99]:
-        print(f"  Distance Evaluation (confidence threshold: {conf}%)")
-        pprint.pprint(results["validation"][f"distance_{conf}"]["ALL"]["F1"])
-
-    print("\n~~~ TEST ~~~")
-    pprint.pprint(results["test"])
+    # print("~~~ VALIDATION ~~~")
+    # pprint.pprint(results["validation"])
+# 
+    # for conf in [0, 20, 40, 50, 60, 70, 80, 90, 95, 99]:
+    #     print(f"  Distance Evaluation (confidence threshold: {conf}%)")
+    #     pprint.pprint(results["validation"][f"distance_{conf}"]["ALL"]["F1"])
+# 
+    # print("\n~~~ TEST ~~~")
+    # pprint.pprint(results["test"])
     # now, save or not the evaluations
     if args.save == True:
         save_results(checkpoint, results, weights_path)
