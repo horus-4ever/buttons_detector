@@ -774,12 +774,12 @@ class DecoderAttentionEvaluation(AttentionEvaluation):
     def __init__(self, confidence_threshold: float = 0.9):
         self.confidence_threshold = confidence_threshold
 
-    def _compute_image_mean_distance(self, outputs):
+    def _compute_image_mean_distance(self, outputs, layer: int = -1):
         predictions = [pred for pred in Prediction.from_outputs(outputs, image_id="<UNKNOWN>") if pred.confidence >= self.confidence_threshold]
         if not predictions:
             return None, None
-        sampling_locations = outputs["decoder_sampling_locations"][-1].detach().cpu() # [B, 2 * Q, n_heads, n_levels, n_points, 2]
-        attn_weights = outputs["decoder_attn_maps"][-1].detach().cpu() # [B, 2 * Q, n_heads, n_levels, n_points]
+        sampling_locations = outputs["decoder_sampling_locations"][layer].detach().cpu() # [B, 2 * Q, n_heads, n_levels, n_points, 2]
+        attn_weights = outputs["decoder_attn_maps"][layer].detach().cpu() # [B, 2 * Q, n_heads, n_levels, n_points]
         B, Q2, n_heads, n_levels, n_points, _ = sampling_locations.shape
         sampling_locations = sampling_locations.reshape(B, Q2, n_heads * n_levels * n_points, 2)[0] # [2 * Q, n_heads * n_levels * n_points, 2]
         attn_weights = attn_weights.reshape(B, Q2, n_heads * n_levels * n_points)[0] # [2 * Q, n_heads * n_levels * n_points]
@@ -803,19 +803,58 @@ class DecoderAttentionEvaluation(AttentionEvaluation):
         mean_counterpart_distance = (counterpart_distances * all_counterparts_weights).sum() / all_counterparts_weights.sum()
         return mean_button_distance.item(), mean_counterpart_distance.item()
 
+    def _compute_refpoint_mean_distance(self, outputs, layer: int = -1):
+        predictions = [pred for pred in Prediction.from_outputs(outputs, image_id="<UNKNOWN>") if pred.confidence >= self.confidence_threshold]
+        if not predictions:
+            return None, None
+        sampling_locations = outputs["decoder_sampling_locations"][layer].detach().cpu() # [B, 2 * Q, n_heads, n_levels, n_points, 2]
+        attn_weights = outputs["decoder_attn_maps"][layer].detach().cpu() # [B, 2 * Q, n_heads, n_levels, n_points]
+        refpoints = outputs["reference_points"].detach().cpu() # [query_len, 2]
+        B, Q2, n_heads, n_levels, n_points, _ = sampling_locations.shape
+        sampling_locations = sampling_locations.reshape(B, Q2, n_heads * n_levels * n_points, 2)[0] # [2 * Q, n_heads * n_levels * n_points, 2]
+        attn_weights = attn_weights.reshape(B, Q2, n_heads * n_levels * n_points)[0] # [2 * Q, n_heads * n_levels * n_points]
+        # compute the distances
+        button_distances = []
+        counterpart_distances = []
+        for prediction in predictions:
+            ref_point = refpoints[prediction.query_id] # [2]
+            button_sampling_locations = sampling_locations[2 * prediction.query_id] # [n_heads * n_levels * n_points, 2]
+            button_distance = torch.linalg.vector_norm(button_sampling_locations - ref_point.unsqueeze(0), dim=1, ord=2) # [n_heads * n_levels * n_points]
+            counterpart_sampling_locations = sampling_locations[2 * prediction.query_id + 1] # [n_heads * n_levels * n_points, 2]
+            counterpart_distance = torch.linalg.vector_norm(counterpart_sampling_locations - ref_point.unsqueeze(0), dim=1, ord=2) # [n_heads * n_levels * n_points]
+            button_distances.append(button_distance)
+            counterpart_distances.append(counterpart_distance)
+        all_buttons_weights = attn_weights[[2 * prediction.query_id for prediction in predictions]] # [n_predictions, n_heads * n_levels * n_points]
+        all_counterparts_weights = attn_weights[[2 * prediction.query_id + 1 for prediction in predictions]] # [n_predictions, n_heads * n_levels * n_points]
+        button_distances = torch.stack(button_distances)
+        counterpart_distances = torch.stack(counterpart_distances)
+        mean_button_distance = (button_distances * all_buttons_weights).sum() / all_buttons_weights.sum()
+        mean_counterpart_distance = (counterpart_distances * all_counterparts_weights).sum() / all_counterparts_weights.sum()
+        return mean_button_distance.item(), mean_counterpart_distance.item()
+
     def _memory_attn_evaluations(self, outputs: list[tuple[Annotation, dict]]) -> dict:
-        mean_button_distances = []
-        mean_counterpart_distances = []
-        for _, output in outputs:
-            mean_button_distance, mean_counterpart_distance = self._compute_image_mean_distance(output)
-            if mean_button_distance is None or mean_counterpart_distance is None:
-                continue
-            mean_button_distances.append(mean_button_distance)
-            mean_counterpart_distances.append(mean_counterpart_distance)
-        return {
-            "mean_button_distance": sum(mean_button_distances) / len(mean_button_distances) if mean_button_distances else float("nan"),
-            "mean_counterpart_distance": sum(mean_counterpart_distances) / len(mean_counterpart_distances) if mean_counterpart_distances else float("nan")
-        }
+        results = {}
+        for layer in range(3):
+            mean_button_distances = []
+            mean_counterpart_distances = []
+            mean_refpoint_button_distances = []
+            mean_refpoint_counterpart_distances = []
+            for _, output in outputs:
+                mean_button_distance, mean_counterpart_distance = self._compute_image_mean_distance(output, layer=layer)
+                mean_refpoint_button_distance, mean_refpoint_counterpart_distance = self._compute_refpoint_mean_distance(output, layer=layer)
+                if mean_button_distance is None or mean_counterpart_distance is None:
+                    continue
+                mean_button_distances.append(mean_button_distance)
+                mean_counterpart_distances.append(mean_counterpart_distance)
+                mean_refpoint_button_distances.append(mean_refpoint_button_distance)
+                mean_refpoint_counterpart_distances.append(mean_refpoint_counterpart_distance)
+            results[f"layer_{layer+1}"] = {
+                "mean_button_distance": sum(mean_button_distances) / len(mean_button_distances) if mean_button_distances else float("nan"),
+                "mean_counterpart_distance": sum(mean_counterpart_distances) / len(mean_counterpart_distances) if mean_counterpart_distances else float("nan"),
+                "mean_refpoint_button_distance": sum(mean_refpoint_button_distances) / len(mean_refpoint_button_distances) if mean_refpoint_button_distances else float("nan"),
+                "mean_refpoint_counterpart_distance": sum(mean_refpoint_counterpart_distances) / len(mean_refpoint_counterpart_distances) if mean_refpoint_counterpart_distances else float("nan")
+            }
+        return results
 
     def _self_attn_single_evaluation(self, outputs):
         predictions = Prediction.from_outputs(outputs, image_id="<UNKNOWN>")
