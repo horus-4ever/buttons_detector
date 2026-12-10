@@ -864,7 +864,6 @@ class DecoderAttentionEvaluation(AttentionEvaluation):
         n_levels = len(queries_attn_weights)
         results = {}
         for level in range(n_levels):
-            layer_results = {}
             queries_attention_maps = queries_attn_weights[level][0].detach().float().cpu()
             # rearrange the attention maps to have first all the button queries and then all the counterpart queries
             n = queries_attention_maps.shape[-1]
@@ -879,28 +878,47 @@ class DecoderAttentionEvaluation(AttentionEvaluation):
                 queries_attention_maps[indices][:, indices]
             )
 
+            # now how much layers
+            button_to_button = torch.sum(queries_attention_maps[:n // 2, :n // 2].flatten(), dim=0)
+            counterpart_to_button = torch.sum(queries_attention_maps[:n // 2, n // 2:].flatten(), dim=0)
+            counterpart_to_counterpart = torch.sum(queries_attention_maps[n // 2:, n // 2:].flatten(), dim=0)
+            button_to_counterpart = torch.sum(queries_attention_maps[n // 2:, :n // 2].flatten(), dim=0)
+            N = torch.sum(queries_attention_maps.flatten(), dim=0)
+            results[f"layer_{level}_prop"] = {
+                "b2b": button_to_button / N,
+                "b2c": button_to_counterpart / N,
+                "c2c": counterpart_to_counterpart / N,
+                "c2b": counterpart_to_button / N
+            }
+
             if n_predictions == 0 or n_predictions == n // 2:
                 continue
-            # now sum for the counterpart queries
-            button_to_button = queries_attention_maps[:n // 2, :n // 2].sum(dim=0)
-            counterpart_to_button = queries_attention_maps[:n // 2, n // 2:].sum(dim=0)
-            counterpart_to_counterpart = queries_attention_maps[n // 2:, n // 2:].sum(dim=0)
-            _, b_to_b_indices = button_to_button.topk(n_predictions, largest=True, sorted=True)
-            _, c_to_b_indices = counterpart_to_button.topk(n_predictions, largest=True, sorted=True)
-            _, c_to_c_indices = counterpart_to_counterpart.topk(n_predictions, largest=True, sorted=True)
-            b_to_b_overlap = torch.isin(pred_indices, b_to_b_indices).sum().item() / n_predictions
-            c_to_b_overlap = torch.isin(pred_indices, c_to_b_indices).sum().item() / n_predictions
-            c_to_c_overlap = torch.isin(pred_indices, c_to_c_indices).sum().item() / n_predictions
-            # adjust the results with random
-            random_overlap = n_predictions / (n // 2)
-            b_to_b_overlap = (b_to_b_overlap - random_overlap) / (1 - random_overlap)
-            c_to_b_overlap = (c_to_b_overlap - random_overlap) / (1 - random_overlap)
-            c_to_c_overlap = (c_to_c_overlap - random_overlap) / (1 - random_overlap)
-            layer_results["b2b_overlap"] = b_to_b_overlap
-            layer_results["c2b_overlap"] = c_to_b_overlap
-            layer_results["c2c_overlap"] = c_to_c_overlap
-
-            results[f"layer_{level}"] = layer_results
+            for name, reduction in {"sum": torch.sum, "mean": torch.mean}.items():
+                layer_results = {}
+                # now sum for the counterpart queries
+                button_to_button = reduction(queries_attention_maps[:n // 2, :n // 2], dim=0)
+                counterpart_to_button = reduction(queries_attention_maps[:n // 2, n // 2:], dim=0)
+                counterpart_to_counterpart = reduction(queries_attention_maps[n // 2:, n // 2:], dim=0)
+                button_to_counterpart = reduction(queries_attention_maps[n // 2:, :n // 2], dim=0)
+                _, b_to_b_indices = button_to_button.topk(n_predictions, largest=True, sorted=True)
+                _, c_to_b_indices = counterpart_to_button.topk(n_predictions, largest=True, sorted=True)
+                _, c_to_c_indices = counterpart_to_counterpart.topk(n_predictions, largest=True, sorted=True)
+                _, b_to_c_indices = button_to_counterpart.topk(n_predictions, largest=True, sorted=True)
+                b_to_b_overlap = torch.isin(pred_indices, b_to_b_indices).sum().item() / n_predictions
+                c_to_b_overlap = torch.isin(pred_indices, c_to_b_indices).sum().item() / n_predictions
+                c_to_c_overlap = torch.isin(pred_indices, c_to_c_indices).sum().item() / n_predictions
+                b_to_c_overlap = torch.isin(pred_indices, b_to_c_indices).sum().item() / n_predictions
+                # adjust the results with random
+                random_overlap = n_predictions / (n // 2)
+                b_to_b_overlap = (b_to_b_overlap - random_overlap) / (1 - random_overlap)
+                c_to_b_overlap = (c_to_b_overlap - random_overlap) / (1 - random_overlap)
+                c_to_c_overlap = (c_to_c_overlap - random_overlap) / (1 - random_overlap)
+                b_to_c_overlap = (b_to_c_overlap - random_overlap) / (1 - random_overlap)
+                layer_results["b2b_overlap"] = b_to_b_overlap
+                layer_results["c2b_overlap"] = c_to_b_overlap
+                layer_results["c2c_overlap"] = c_to_c_overlap
+                layer_results["b2c_overlap"] = b_to_c_overlap
+                results[f"layer_{level}_{name}"] = layer_results
         return results
 
     def _self_attn_evaluations(self, outputs: list[tuple[Annotation, dict]]):
