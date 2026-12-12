@@ -138,7 +138,7 @@ def init_trainer(model_config: ModelConfig):
 
     scheduler = torch.optim.lr_scheduler.StepLR(
         optimizer,
-        step_size=20,
+        step_size=30, # NOTE: ABLATION longer for real only, step size of 30 instead of 20
         gamma=0.1,
     )
 
