@@ -24,7 +24,7 @@ def get_device(name: str | None):
 
 
 @torch.inference_mode()
-def benchmark(model, x, warmup=100, repetitions=1000):
+def benchmark(model, x, masks, warmup=100, repetitions=1000):
     model.eval()
     device = x.device
     # Initialize CUDA events
@@ -33,12 +33,12 @@ def benchmark(model, x, warmup=100, repetitions=1000):
     timings = np.zeros(repetitions)
     # Warm-up (not included in measurements)
     for _ in range(warmup):
-        _ = model(x)
+        _ = model(x, masks)
     torch.cuda.synchronize(device)
     # Measure inference time
     for i in range(repetitions):
         starter.record()
-        _ = model(x)
+        _ = model(x, masks)
         ender.record()
         torch.cuda.synchronize(device)
         timings[i] = starter.elapsed_time(ender)
@@ -59,5 +59,6 @@ if __name__ == "__main__":
 
     # [B, 3, W, H]
     x = torch.randn(1, 3, 512, 512, device=device)
-    results = benchmark(model, x)
+    masks = torch.zeros([1, 512, 512], device=device)
+    results = benchmark(model, x, masks)
     pprint(results)
