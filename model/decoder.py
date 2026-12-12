@@ -37,7 +37,7 @@ class Decoder(nn.Module):
         # normalization layer
         self.norm = nn.LayerNorm(d_model)
 
-    def forward(self, input, memory, reference_points, spatial_shapes, query_embed: Optional[Tensor], refpoints_embed, memory_key_padding_mask: Optional[Tensor] = None):
+    def forward(self, input, memory, reference_points, spatial_shapes, query_embed: Optional[Tensor], memory_key_padding_mask: Optional[Tensor] = None):
         """
         - input: [B, num_queries, embed_dim]
         - memory: [B, sum_l(Hl * Wl), embed_dim]
@@ -45,7 +45,6 @@ class Decoder(nn.Module):
         - spatial_shapes: [num_levels, 2]
         - pos: [B, suml(Hl * Wl), embed_dim]
         - query_embed: [num_queries, embed_dim]
-        - refpoints_embed: [RpQ, embed_dim]
         - memory_key_padding_mask: [B, 1, suml(Hl * Wl)]
         """
         decoder_attn_weights = []
@@ -61,7 +60,6 @@ class Decoder(nn.Module):
                 reference_points=reference_points,
                 spatial_shapes=spatial_shapes,
                 query_embed=query_embed,
-                refpoints_embed=refpoints_embed, # [RpQ, embed_dim]
                 memory_key_padding_mask=memory_key_padding_mask # [B, 1, sum_l(Hl, Wl)]
             )
             decoder_attn_weights.append(attn_weights)
@@ -115,29 +113,8 @@ class DecoderLayer(nn.Module):
 
     def with_pos_embed(self, tensor, pos: Optional[Tensor]):
         return tensor if pos is None else tensor + pos
-    
-    def with_queries_embed(self, tensor, query_embed: Tensor, refpoints_embed: Tensor):
-        """
-        - tensor: [..., num_queries * RqP, embed_dim]
-        - query_embed: [num_queries, embed_dim]
-        - refpoints_embed: [RqP, embed_dim]
 
-        - output: [B, num_queries * RqP, embed_dim]
-        """
-        Q, C = query_embed.size()
-        # first reshape the query embed correctly
-        # [num_queries, embed_dim] -> [num_queries, RqP, embed_dim]
-        query_embed = query_embed.unsqueeze(1).expand(Q, self.num_ref_points_per_query, C).contiguous()
-        # [num_queries, RqP, embed_dim] -> [num_queries * RqP, embed_dim]
-        query_embed = query_embed.view(Q * self.num_ref_points_per_query, C)
-        # then reshape the refpoints embed correctly
-        # [RqP, embed_dim] -> [num_queries, RqP, embed_dim]
-        refpoints_embed = refpoints_embed.unsqueeze(0).expand(Q, self.num_ref_points_per_query, C).contiguous()
-        # [num_queries, RqP, embed_dim] -> [num_queries * RqP, embed_dim]
-        refpoints_embed = refpoints_embed.view(Q * self.num_ref_points_per_query, C)
-        return tensor + query_embed + refpoints_embed
-
-    def forward(self, input, memory, reference_points, spatial_shapes, query_embed: Tensor, refpoints_embed, memory_key_padding_mask: Optional[Tensor] = None):
+    def forward(self, input, memory, reference_points, spatial_shapes, query_embed: Tensor, memory_key_padding_mask: Optional[Tensor] = None):
         """
         - input: [B, num_queries, RpQ, embed_dim]
         - memory: [B, query_len, embed_dim]
@@ -151,7 +128,7 @@ class DecoderLayer(nn.Module):
         input = input.view(B, Q * RQP, C)
         # computes k and q for queries attention
         # [B, RpQ * num_queries, embed_dim]
-        k_queries = q_queries = self.with_queries_embed(input, query_embed, refpoints_embed)
+        k_queries = q_queries = self.with_pos_embed(input, query_embed)
         v_queries = input
         # compute self-attention on queries and dropout
         queries_attention_out, queries_attention_weights = self.queries_attention(
@@ -169,7 +146,7 @@ class DecoderLayer(nn.Module):
         # computes v, k and q for memory attention
         v_memory = memory # [B, query_len, embed_dim]
         # [B, num_queries * RqP, embed_dim]
-        q_memory = self.with_queries_embed(add_norm_out, query_embed, refpoints_embed)
+        q_memory = self.with_pos_embed(add_norm_out, query_embed)
         # resize the reference_points to the right size
         # NOTE: BEGIN ABLATION
         # [Q, 2] -> [Q * RpQ, 2]
