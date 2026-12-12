@@ -153,16 +153,17 @@ class DecoderLayer(nn.Module):
         # [B, RpQ * num_queries, embed_dim]
         k_queries = q_queries = self.with_queries_embed(input, query_embed, refpoints_embed)
         v_queries = input
-        # NOTE: ========== ABLATION : no CC ==============
+        # NOTE: ========== ABLATION : no CC and no CB ==============
         attn_mask = torch.zeros(
             (Q * RQP, Q * RQP),
             dtype=torch.bool,
             device=input.device
         )
         # buttons and counterpart are interleaved (BCBCBCBC)
-        attn_mask[1::2, 1::2] = True
+        attn_mask[1::2, 1::2] = True # removes the CC
+        attn_mask[0::2, 1::2] = True # removes the CB
         attn_mask.fill_diagonal_(False)
-        # NOTE: ==========================================
+        # NOTE: ====================================================
         # compute self-attention on queries and dropout
         queries_attention_out, queries_attention_weights = self.queries_attention(
             q_queries, k_queries, v_queries,
