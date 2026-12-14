@@ -37,14 +37,14 @@ class Decoder(nn.Module):
         # normalization layer
         self.norm = nn.LayerNorm(d_model)
 
-    def forward(self, input, memory, reference_points, spatial_shapes, query_embed: Optional[Tensor], memory_key_padding_mask: Optional[Tensor] = None):
+    def forward(self, input, memory, reference_points, spatial_shapes, pair_embed: Optional[Tensor], memory_key_padding_mask: Optional[Tensor] = None):
         """
         - input: [B, num_queries, embed_dim]
         - memory: [B, sum_l(Hl * Wl), embed_dim]
         - reference_points: NOTE: ABLATION [num_queries, 2]
         - spatial_shapes: [num_levels, 2]
         - pos: [B, suml(Hl * Wl), embed_dim]
-        - query_embed: [num_queries, embed_dim]
+        - pair_embed: [num_queries // 2, embed_dim]
         - memory_key_padding_mask: [B, 1, suml(Hl * Wl)]
         """
         decoder_attn_weights = []
@@ -52,14 +52,15 @@ class Decoder(nn.Module):
         queries_attention_weights = []
         # loop over the decoder layers
         B, Q, C = input.size()
-        output = input[:, :, None, :].expand(B, Q, self.num_ref_points_per_query, C).contiguous()
+        # [B, Q, C] -> [B, Q // 2, C]
+        output = input.view(B, Q // 2, self.num_ref_points_per_query, C).contiguous()
         for layer in self.layers:
             output, attn_weights, sampling_locations, queries_layer_attention_weights = layer(
                 input=output,
                 memory=memory,
                 reference_points=reference_points,
                 spatial_shapes=spatial_shapes,
-                query_embed=query_embed,
+                pair_embed=pair_embed,
                 memory_key_padding_mask=memory_key_padding_mask # [B, 1, sum_l(Hl, Wl)]
             )
             decoder_attn_weights.append(attn_weights)
@@ -114,21 +115,22 @@ class DecoderLayer(nn.Module):
     def with_pos_embed(self, tensor, pos: Optional[Tensor]):
         return tensor if pos is None else tensor + pos
 
-    def forward(self, input, memory, reference_points, spatial_shapes, query_embed: Tensor, memory_key_padding_mask: Optional[Tensor] = None):
+    def forward(self, input, memory, reference_points, spatial_shapes, pair_embed: Tensor, memory_key_padding_mask: Optional[Tensor] = None):
         """
-        - input: [B, num_queries, RpQ, embed_dim]
+        - input: [B, num_queries // 2, RpQ, embed_dim]
         - memory: [B, query_len, embed_dim]
         - reference_points: NOTE: ABLATION [query_len, 2]
-        - query_embed: [num_queries, embed_dim]
+        - pair_embed: [num_queries // 2, embed_dim]
         - refpoints_embed: [RpQ, embed_dim]
         - memory_key_padding_mask: [B, 1, sum_l(Hl, Wl)]
         """
-        B, Q, RQP, C = input.size()
-        # [B, num_queries, RpQ, embed_dim] -> [B, RpQ * num_queries, embed_dim]
-        input = input.view(B, Q * RQP, C)
+        B, Q_2, RQP, C = input.size()
+        # [B, num_queries // 2, RpQ, embed_dim] -> [B, num_queries, embed_dim]
+        input = input.view(B, Q_2 * RQP, C)
+        pair_embed = pair_embed[:, None, :].expand(Q_2, RQP, C).contiguous().view(Q_2 * RQP, C)
         # computes k and q for queries attention
-        # [B, RpQ * num_queries, embed_dim]
-        k_queries = q_queries = self.with_pos_embed(input, query_embed)
+        # [B, num_queries, embed_dim]
+        k_queries = q_queries = self.with_pos_embed(input, pair_embed)
         v_queries = input
         # compute self-attention on queries and dropout
         queries_attention_out, queries_attention_weights = self.queries_attention(
@@ -138,26 +140,26 @@ class DecoderLayer(nn.Module):
         )
         queries_attention_out = self.dropout1(queries_attention_out)
         # add and normalize
-        # add_norm_out: [B, num_queries * RpQ, embed_dim]
+        # add_norm_out: [B, num_queries, embed_dim]
         add_norm_out = input + queries_attention_out
         add_norm_out = self.norm1(add_norm_out)
 
         # now, the decoder part
         # computes v, k and q for memory attention
         v_memory = memory # [B, query_len, embed_dim]
-        # [B, num_queries * RqP, embed_dim]
-        q_memory = self.with_pos_embed(add_norm_out, query_embed)
+        # [B, num_queries, embed_dim]
+        q_memory = self.with_pos_embed(add_norm_out, pair_embed)
         # resize the reference_points to the right size
         # NOTE: BEGIN ABLATION
-        # [Q, 2] -> [Q * RpQ, 2]
+        # [Q // 2, 2] -> [Q, 2]
         reference_points = reference_points.repeat_interleave(self.num_ref_points_per_query, dim=0)
-        # [Q * RpQ, 2] -> [batch, Q * RpQ, num_levels, 2]
-        reference_points = reference_points[None, :, None, :].expand(B, Q * self.num_ref_points_per_query, self.num_levels, 2)
+        # [Q, 2] -> [batch, Q, num_levels, 2]
+        reference_points = reference_points[None, :, None, :].expand(B, Q_2 * self.num_ref_points_per_query, self.num_levels, 2)
         # NOTE: END ABLATION
         # compute self-attention
         memory_attention_out, memory_attention_weights, memory_attention_sampling_locations = self.memory_attention(
-            query=q_memory, # [B, num_queries * RpQ, embed_dim]
-            reference_points=reference_points, # [batch, Q * RpQ, num_levels, 2]
+            query=q_memory, # [B, num_queries, embed_dim]
+            reference_points=reference_points, # [batch, Q, num_levels, 2]
             values=v_memory, # [B, query_len, embed_dim]
             spatial_shapes=spatial_shapes, # [num_levels, 2]
             key_padding_mask=memory_key_padding_mask, # [B, 1, sum_l(Hl, Wl)]
@@ -166,9 +168,9 @@ class DecoderLayer(nn.Module):
         # result: [B, Q * RpQ, embed_dim]
         memory_attention_out = self.dropout2(memory_attention_out)
         # add and normalize
-        # add_norm_out: [B, num_queries * RpQ, embed_dim]
-        # memory_attention_out: [B, Q * RpQ, embed_dim]
-        # [B, num_queries * RpQ, embed_dim]
+        # add_norm_out: [B, num_queries, embed_dim]
+        # memory_attention_out: [B, Q, embed_dim]
+        # [B, num_queries, embed_dim]
         add_norm_out = add_norm_out + memory_attention_out
         add_norm_out = self.norm2(add_norm_out)
         # ffn
@@ -176,6 +178,6 @@ class DecoderLayer(nn.Module):
         ffn_out = self.dropout3(ffn_out)
         # add and normalize
         result = add_norm_out + ffn_out
-        result = self.norm3(result) # [B, Q * RpQ, embed_dim]
-        result = result.view(B, Q, self.num_ref_points_per_query, C)
+        result = self.norm3(result) # [B, Q, embed_dim]
+        result = result.view(B, Q_2, self.num_ref_points_per_query, C)
         return result, memory_attention_weights, memory_attention_sampling_locations, queries_attention_weights

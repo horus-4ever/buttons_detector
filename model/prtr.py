@@ -52,7 +52,8 @@ class PRTR(nn.Module):
             dropout=dropout,
             activation=activation
         )
-        self.query_embed = nn.Embedding(num_queries // 2, self.d_model * 2)
+        self.pair_queries = nn.Embedding(num_queries, self.d_model)
+        self.pair_embed = nn.Embedding(num_queries // 2, self.d_model)
         self.position_embedding = PositionEmbeddingSine2D(num_pos_feats=self.d_model // 2)
         self.class_head = nn.Linear(self.d_model, num_classes + 1)
         # NEW: the button head now predicts the bounding box
@@ -129,7 +130,8 @@ class PRTR(nn.Module):
             features=feature_maps, # num_levels * [B, embed_dim, Hl, Wl]
             masks=multilevel_masks, # num_levels * [B, 1, Hl, Wl]
             pos_embeds=position_embeddings, # num_levels * [B, embed_dim, Hl, Wl]
-            query_embed=self.query_embed.weight, # [num_queries, embed_dim * 2]
+            pair_queries=self.pair_queries.weight, # [num_queries, embed_dim]
+            pair_embed=self.pair_embed.weight # [num_queries // 2, embed_dim]
         )
         # hs: [B, query_len, embed_dim]
         # NOTE: BEGIN ABLATION reference_points: [num_queries, 2]

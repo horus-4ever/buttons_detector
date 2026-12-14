@@ -53,10 +53,11 @@ class DeformableTransformer(nn.Module):
         # reference points in the decoder are learned from linear projection from object queries
         self.proj_reference_points = nn.Linear(d_model, 2)
 
-    def forward(self, features, query_embed, pos_embeds, masks):
+    def forward(self, features, pair_queries, pair_embed, pos_embeds, masks):
         """
         - features: num_levels * [B, embed_dim, Hl, Wl]
-        - query_embed: [num_queries, embed_dim * 2]
+        - pair_queries: [num_queries, embed_dim]
+        - pair_embed: [num_queries // 2, embed_dim]
         - pos_embeds: num_levels * [B, embed_dim, Hl, Wl]
         - masks: num_levels * [B, 1, Hl, Wl]
         """
@@ -89,7 +90,7 @@ class DeformableTransformer(nn.Module):
         # [B, suml(Hl * Wl), embed_dim]
         pos_flatten = torch.cat(pos_flatten, dim=1)
         # make the spatial shapes be a tensor
-        spatial_shapes = torch.tensor(spatial_shapes, device=query_embed.device)
+        spatial_shapes = torch.tensor(spatial_shapes, device=pair_queries.device)
         # forward of encoder
         memory, encoder_attention_weights, encoder_sampling_locations = self.encoder(
             input=feat_flatten, # [batch, sum_l(Hl * Wl), embed_dim]
@@ -98,24 +99,22 @@ class DeformableTransformer(nn.Module):
             src_key_padding_mask=mask_flatten, # [B, 1, sum_l(Hl, Wl)]
         ) # [B, sum_l(Hl * Wl), embed_dim]
 
-        B, Q, C = memory.size()
+        B, _, C = memory.size()
         # now prepare the input to the decoder
-        # 2 * [num_queries, embed_dim]
-        object_embed, object_queries = torch.split(query_embed, self.d_model, 1)
         # [num_queries, embed_dim] -> [B, num_queries, embed_dim]
-        object_queries = object_queries.expand(B, -1, -1)
+        pair_queries = pair_queries.expand(B, -1, -1)
         # now we get the reference points by linear projection
         # NOTE: BEGIN ABLATION
         # NOTE: The number of reference points is now of [Q, 2]: one reference point per query
         # NOTE: END ABLATION
         # [Q, 2]
-        reference_points = self.proj_reference_points(object_embed).sigmoid()
+        reference_points = self.proj_reference_points(pair_embed).sigmoid()
         result, decoder_attn_maps, decoder_sampling_locations, queries_attention_weights = self.decoder(
-            input=object_queries, # [B, num_queries, embed_dim]
+            input=pair_queries, # [B, num_queries, embed_dim]
             memory=memory, # [B, sum_l(Hl * Wl), embed_dim]
             reference_points=reference_points, # NOTE: ABLATION [query_len, 2]
             spatial_shapes=spatial_shapes, # [num_levels, 2]
-            query_embed=object_embed, # [num_queries, embed_dim]
+            pair_embed=pair_embed, # [num_queries // 2, embed_dim]
             memory_key_padding_mask=mask_flatten, # [B, 1, suml(Hl * Wl)]
         )
         # decoder_attn_weights: decoder_layers * [batch, query_len * RqP, heads, num_levels, num_points]
