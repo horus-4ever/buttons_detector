@@ -142,7 +142,7 @@ class PRTR(nn.Module):
         # NEW: the button head now predicts the bounding box
         # [B, Q, RpQ, embed_dim] -> [B, Q, embed_dim]
         # class_head_input = hs.mean(dim=2) # take the mean over RpQ
-        class_head_input = hs[:, :, 0, :] # NOTE: ABLATION: take the button queries only for classification
+        class_head_input = hs[:, :, 1, :] # NOTE: ABLATION: take the counterpart queries only for classification
         pred_logits = self.class_head(class_head_input) # [B, num_queries, num_classes+1]
         # for the buttons we of course need to keep by RpQ
         # [B, query_len, RpQ, 4]
